@@ -10,18 +10,17 @@ MindSculpt is a reflective creative tool. It does not diagnose, treat, or replac
 
 ## Features
 
-- MindSculpt-branded control overlay and landing experience
-- Expression Mode selection (Calm, Overwhelmed, Anger, Scattered, Hopeful, Numb, Custom)
-- Stroke Style selection (Balloon, Ribbon, Glass, Smoke, Crystal, Spark, Thread, Ink)
+- MindSculpt-branded control overlay
+- Expression Mode selection (`calm`, `overwhelmed`, `anger`, `scattered`, `hopeful`, `numb`, `custom`)
+- Stroke Style selection (`balloon`, `ribbon`, `glass`, `spark`, plus optional styles)
 - Gesture-first 3D drawing with dynamic style changes from movement speed/sharpness
 - Session summary and safety-focused reflection panel after finishing
-- Privacy-safe storage: no raw camera video is persisted
+- Privacy-safe storage: no raw camera video is persisted or transmitted
 
 ## Requirements
 
 - Python 3.9+
 - Webcam
-- Optional microphone
 
 ## Installation
 
@@ -42,6 +41,7 @@ S                         Start Reflection
 F                         Finish Reflection and open reflection panel
 [ / ]                     Previous/next Expression Mode
 ; / '                     Previous/next Stroke Style
+E                         Edit optional written context
 Point/Pinch               Draw expressive strokes
 Open palm (3s)            Build first 3D object or add another 3D layer
 Thumbs up (hold)          Cycle brush color in Custom mode
@@ -58,9 +58,7 @@ Optional flags:
 python mindsculpt.py --help
 
 --no-camera     Disable camera input
---no-audio      Disable audio input
 --headless      Run without the live window
---api-key KEY   Anthropic API key for Claude reflections
 --duration SEC  Auto-stop after N seconds, or 0 to run until quit
 ```
 
@@ -68,13 +66,12 @@ python mindsculpt.py --help
 
 ```text
 Webcam -> MediaPipe Hands -> gesture features + pointer state
-Mic -> librosa/sounddevice -> audio features
                  |
                  v
-        Emotion fusion model/fallback
+Session metrics + style dynamics -> Live expressive 3D sculpture
                  |
                  v
-   Live drawing overlay + emotional mesh panel
+Finish Reflection -> Summary panel + gentle reflection prompts
 ```
 
 ## Files
@@ -82,11 +79,9 @@ Mic -> librosa/sounddevice -> audio features
 ```text
 mindsculpt.py         Main live application loop and UI
 gesture_analyzer.py   Hand tracking and drawing gestures
-audio_analyzer.py     Audio capture and feature extraction
-emotion_fusion.py     ONNX/PyTorch wrapper with safe fallback logic
-mesh_deformer.py      Emotional mesh deformation logic
-session_manager.py    Session snapshots and saved summaries
-claude_integration.py Optional Claude reflection support
+expression_modes.py   Expression mode and style configuration
+session_metrics.py    Derived gesture/session metrics
+reflection_engine.py  Safe non-clinical reflection generation
 ```
 
 ## Troubleshooting
@@ -95,12 +90,6 @@ If the camera does not open, try:
 
 ```bash
 python mindsculpt.py --no-camera
-```
-
-If the microphone is unavailable, try:
-
-```bash
-python mindsculpt.py --no-audio
 ```
 
 If rendering feels heavy, reduce the mesh detail in [mindsculpt.py](/C:/Users/etien/claude/Claude-Builder-Hackathon/mindsculpt.py).
