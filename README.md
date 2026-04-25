@@ -1,22 +1,21 @@
-# MindSculpt - Real-time Emotional Sculpting Air Canvas
+# MindSculpt - Gesture-Based Creative Reflection
 
-A live webcam drawing app where you sketch in the air with hand gestures while an emotional mesh updates beside the camera feed in real time.
+A live webcam drawing app where you shape expressive 3D sculpture from hand movement, then receive a gentle reflection based on movement and visual patterns.
 
 ## Overview
 
-This project now behaves much closer to `janusdesigns/air-canvas`: it opens a continuous live view, tracks your hand, lets you draw with a pointed index finger, and shows an always-updating visual response instead of waiting for a fixed two-minute session to finish. The app is implemented in Python only.
+Core tagline: **Movement goes in -> 3D expression comes out -> insight comes back.**
+
+MindSculpt is a reflective creative tool. It does not diagnose, treat, or replace professional care.
 
 ## Features
 
-- Live air drawing with one-finger pointing
-- Real-time gesture analysis with MediaPipe
-- Real-time audio analysis with librosa and sounddevice
-- Retro split-screen visualization layout styled like the reference mockups
-- Improved 3D manipulation with rotate/pan/zoom control modes
-- Layered 3D building so new sketches can be stacked on top of existing geometry
-- Live emotional mesh preview rendered in the same window
-- Graceful fallbacks when optional ML or API packages are missing
-- Session snapshots and optional Claude reflection when you quit
+- MindSculpt-branded control overlay and landing experience
+- Expression Mode selection (Calm, Overwhelmed, Anger, Scattered, Hopeful, Numb, Custom)
+- Stroke Style selection (Balloon, Ribbon, Glass, Smoke, Crystal, Spark, Thread, Ink)
+- Gesture-first 3D drawing with dynamic style changes from movement speed/sharpness
+- Session summary and safety-focused reflection panel after finishing
+- Privacy-safe storage: no raw camera video is persisted
 
 ## Requirements
 
@@ -39,27 +38,19 @@ python mindsculpt.py
 Controls:
 
 ```text
-Point with index finger   Draw
-Thumbs up (hold)          Cycle brush color (drawing) / cycle 3D control mode (object)
-2-hand thumbs up (hold)   Cycle 3D control mode in reverse
+S                         Start Reflection
+F                         Finish Reflection and open reflection panel
+[ / ]                     Previous/next Expression Mode
+; / '                     Previous/next Stroke Style
+Point/Pinch               Draw expressive strokes
 Open palm (3s)            Build first 3D object or add another 3D layer
-Pinch + move              Manipulate object in selected control mode
-Fist hold                 Clear all strokes/object layers (auto-saves first)
-
-Layer workflow:
-1) Hold open palm 3s to enter 3D mode (drawing locks).
-2) Hold open palm 3s again to return to layer drawing mode.
-3) Draw the new layer, then hold open palm 3s to add it on top of existing 3D.
-
-Keyboard fallback only:
-P                         Show save policy hint (save happens on clear)
-V                         Toggle design gallery view
-C                         Clear all strokes/object layers
-R                         Reset 3D transform
-Q / Esc                   Quit and save session
+Thumbs up (hold)          Cycle brush color in Custom mode
+Q / Esc                   Quit
 ```
 
-When you clear (`C`) or trigger a gesture clear, the current design is automatically saved to `saved_designs/` as a PNG plus JSON metadata.
+Safety note:
+
+MindSculpt is a reflective creative tool. It does not diagnose, treat, or replace professional care.
 
 Optional flags:
 

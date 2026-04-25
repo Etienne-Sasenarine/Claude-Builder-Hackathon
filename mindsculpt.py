@@ -51,6 +51,16 @@ class MindSculptApp:
     ROTATE_GAIN = 0.42
     PAN_GAIN = 0.2
     ZOOM_GAIN = 0.055
+    EXPRESSION_MODES: Dict[str, Dict[str, object]] = {
+        "Calm": {"palette": [(225, 190, 160), (235, 205, 175), (245, 220, 190)], "jitter": 0.001, "glow": 0.7, "thickness": 0.9},
+        "Overwhelmed": {"palette": [(80, 80, 235), (100, 130, 255), (55, 40, 215)], "jitter": 0.005, "glow": 1.2, "thickness": 1.2},
+        "Anger": {"palette": [(40, 80, 255), (50, 120, 255), (80, 170, 255)], "jitter": 0.007, "glow": 1.35, "thickness": 1.3},
+        "Scattered": {"palette": [(210, 130, 255), (140, 210, 255), (255, 210, 140)], "jitter": 0.01, "glow": 1.0, "thickness": 1.05},
+        "Hopeful": {"palette": [(220, 200, 255), (210, 215, 255), (235, 235, 255)], "jitter": 0.002, "glow": 1.0, "thickness": 1.0},
+        "Numb": {"palette": [(120, 120, 140), (130, 130, 150), (100, 100, 120)], "jitter": 0.0015, "glow": 0.45, "thickness": 0.85},
+        "Custom": {"palette": [], "jitter": 0.0, "glow": 1.0, "thickness": 1.0},
+    }
+    STROKE_STYLES = ["Balloon", "Ribbon", "Glass", "Smoke", "Crystal", "Spark", "Thread", "Ink"]
 
     def __init__(
         self,
@@ -81,6 +91,7 @@ class MindSculptApp:
 
         self.running = False
         self.session_start_time = None
+        self.runtime_start_time = None
         self.current_emotional_state = {
             "agitation": 0.0,
             "openness": 0.5,
@@ -126,6 +137,15 @@ class MindSculptApp:
         self.pinch_history = deque(maxlen=6)
         self.mode_switch_hold_start = None
         self.color_cycle_hold_start = None
+        self.app_state = "reflecting"  # reflecting | summary
+        self.expression_mode = "Calm"
+        self.stroke_style = "Ribbon"
+        self.pending_action: Optional[str] = None
+        self.reflection_text = ""
+        self.reflection_questions: List[str] = []
+        self.session_summary_data: Dict[str, object] = {}
+        self._setup_metric_state()
+        self.ui_buttons = self._build_ui_buttons()
 
     def start(self):
         print("=" * 56)
@@ -138,18 +158,20 @@ class MindSculptApp:
             if self.audio_analyzer.stream:
                 print("Audio capture started")
 
-        self.session_manager.start_session()
-        self.session_start_time = time.time()
+        self._start_reflection()
+        self.runtime_start_time = time.time()
         self.running = True
 
         if not self.headless:
             cv2.namedWindow(self.WINDOW_NAME, cv2.WINDOW_NORMAL)
+            cv2.setMouseCallback(self.WINDOW_NAME, self._on_mouse)
 
         self._main_loop()
 
     def _main_loop(self):
         while self.running:
             loop_start = time.time()
+            runtime_elapsed = loop_start - self.runtime_start_time if self.runtime_start_time is not None else 0.0
             elapsed = loop_start - self.session_start_time
             delta_time = max(1e-3, loop_start - self.last_frame_time)
             self.last_frame_time = loop_start
@@ -161,7 +183,8 @@ class MindSculptApp:
             frame = self._read_frame()
             gesture_features = None
             if frame is not None and self.gesture_analyzer:
-                gesture_features = self.gesture_analyzer.process_frame(frame, elapsed)
+                # MediaPipe video-mode timestamps must be strictly monotonic across the whole app run.
+                gesture_features = self.gesture_analyzer.process_frame(frame, runtime_elapsed)
 
             audio_features = None
             if self.use_audio and self.audio_analyzer:
@@ -170,11 +193,15 @@ class MindSculptApp:
             if gesture_features or audio_features:
                 self._update_emotional_state(gesture_features, audio_features)
 
-            if gesture_features:
-                self._update_drawing(gesture_features)
+            if self.app_state == "reflecting" and gesture_features:
+                self._update_drawing(gesture_features, elapsed)
                 self._update_object_interaction(gesture_features, elapsed)
             self._apply_object_dynamics()
-            self.session_manager.take_snapshot(self.current_emotional_state, elapsed)
+            if self.app_state == "reflecting":
+                self.session_manager.take_snapshot(self.current_emotional_state, elapsed)
+
+            if self.pending_action:
+                self._handle_pending_action()
 
             if not self.headless:
                 ui_frame = self._compose_ui(frame, elapsed, gesture_features, audio_features)
@@ -237,7 +264,7 @@ class MindSculptApp:
 
         self.current_emotional_state = self.emotion_fusion.predict_from_dict(gesture_base, audio_base)
 
-    def _update_drawing(self, gesture_features: Dict[str, object]):
+    def _update_drawing(self, gesture_features: Dict[str, object], elapsed: float):
         if self.object_mode:
             if self.current_stroke:
                 self.current_stroke.clear()
@@ -248,9 +275,11 @@ class MindSculptApp:
         is_drawing = bool(gesture_features.get("is_drawing")) and pointer_norm is not None
 
         if is_drawing:
-            point = (float(pointer_norm[0]), float(pointer_norm[1]))
+            point = self._stylize_point((float(pointer_norm[0]), float(pointer_norm[1])), gesture_features)
+            self._update_metrics_from_point(point, elapsed)
             if not self.current_stroke:
                 self.current_stroke.append(point)
+                self.current_stroke_speeds.append(0.0)
             else:
                 last_point = self.current_stroke[-1]
                 distance = np.hypot(point[0] - last_point[0], point[1] - last_point[1])
@@ -261,19 +290,29 @@ class MindSculptApp:
                             float(last_point[1] * 0.35 + point[1] * 0.65),
                         )
                     )
+                    self.current_stroke_speeds.append(float(gesture_features.get("velocity", 0.0)))
             self.sketch_dirty = True
             self.last_pointer = point
+            self.metric_state["active_draw_time"] += max(0.0, elapsed - self.metric_state["last_metric_ts"])
+            self.metric_state["last_metric_ts"] = elapsed
             return
 
         if len(self.current_stroke) > 2:
             self.completed_strokes.append(
                 {
                     "points": self.current_stroke.copy(),
-                    "color": self.DRAW_COLORS[self.color_index],
+                    "color": self._active_color(),
+                    "style": self.stroke_style,
+                    "mode": self.expression_mode,
+                    "energy": float(np.mean(self.current_stroke_speeds)) if self.current_stroke_speeds else 0.0,
                 }
             )
             self.sketch_dirty = True
+            self.metric_state["total_strokes"] += 1
+        if elapsed - self.metric_state["last_draw_elapsed"] > 0.8:
+            self.metric_state["pause_count"] += 1
         self.current_stroke.clear()
+        self.current_stroke_speeds.clear()
         self.last_pointer = None
 
     def _update_object_interaction(self, gesture_features: Dict[str, object], elapsed: float):
@@ -398,7 +437,209 @@ class MindSculptApp:
         self.object_pan_velocity *= 0.83
         self.object_zoom_velocity *= 0.8
 
+    def _setup_metric_state(self):
+        self.metric_state = {
+            "total_points": 0,
+            "total_strokes": 0,
+            "total_distance": 0.0,
+            "avg_speed_sum": 0.0,
+            "avg_speed_count": 0,
+            "max_speed": 0.0,
+            "direction_changes": 0,
+            "pause_count": 0,
+            "active_draw_time": 0.0,
+            "last_point": None,
+            "last_vector": None,
+            "last_draw_elapsed": 0.0,
+            "last_metric_ts": 0.0,
+            "bbox_min": np.array([1.0, 1.0], dtype=np.float32),
+            "bbox_max": np.array([0.0, 0.0], dtype=np.float32),
+        }
+        self.current_stroke_speeds: List[float] = []
+
+    def _build_ui_buttons(self) -> Dict[str, Tuple[int, int, int, int]]:
+        return {
+            "start": (26, 45, 190, 36),
+            "finish": (228, 45, 190, 36),
+            "reset": (430, 45, 190, 36),
+            "mode_prev": (632, 45, 34, 36),
+            "mode_next": (914, 45, 34, 36),
+            "style_prev": (632, 88, 34, 36),
+            "style_next": (914, 88, 34, 36),
+        }
+
+    def _on_mouse(self, event, x, y, _flags, _param):
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        for action, rect in self.ui_buttons.items():
+            rx, ry, rw, rh = rect
+            if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                self.pending_action = action
+                break
+
+    def _handle_pending_action(self):
+        action = self.pending_action
+        self.pending_action = None
+        if action == "start":
+            self._start_reflection()
+        elif action == "finish":
+            self._finish_reflection()
+        elif action == "reset":
+            self._clear_canvas("Sculpture reset")
+            self.object_layers.clear()
+            self.object_data = None
+            self.app_state = "reflecting"
+            self.reflection_text = ""
+            self.reflection_questions = []
+            self.session_summary_data = {}
+        elif action == "mode_prev":
+            self._cycle_expression_mode(-1)
+        elif action == "mode_next":
+            self._cycle_expression_mode(1)
+        elif action == "style_prev":
+            self._cycle_stroke_style(-1)
+        elif action == "style_next":
+            self._cycle_stroke_style(1)
+
+    def _start_reflection(self):
+        self.app_state = "reflecting"
+        self.reflection_text = ""
+        self.reflection_questions = []
+        self.session_summary_data = {}
+        self._setup_metric_state()
+        self.session_manager.start_session()
+        self.session_start_time = time.time()
+        self.last_snap_label = "Reflection started. Pinch/point to sculpt."
+
+    def _finish_reflection(self):
+        if self.app_state != "reflecting":
+            return
+        self.app_state = "summary"
+        self.session_summary_data = self._compute_session_metrics()
+        self.reflection_text, self.reflection_questions = self._build_reflection(self.session_summary_data)
+        self.last_snap_label = "Reflection complete"
+
+    def _cycle_expression_mode(self, direction: int):
+        keys = list(self.EXPRESSION_MODES.keys())
+        idx = keys.index(self.expression_mode)
+        self.expression_mode = keys[(idx + direction) % len(keys)]
+        self.last_snap_label = f"Expression Mode: {self.expression_mode}"
+
+    def _cycle_stroke_style(self, direction: int):
+        idx = self.STROKE_STYLES.index(self.stroke_style)
+        self.stroke_style = self.STROKE_STYLES[(idx + direction) % len(self.STROKE_STYLES)]
+        self.last_snap_label = f"Stroke Style: {self.stroke_style}"
+
+    def _active_color(self) -> Tuple[int, int, int]:
+        cfg = self.EXPRESSION_MODES.get(self.expression_mode, self.EXPRESSION_MODES["Custom"])
+        palette = cfg.get("palette", [])
+        if self.expression_mode != "Custom" and palette:
+            total = len(self.completed_strokes) + len(self.current_stroke)
+            return palette[total % len(palette)]
+        return self.DRAW_COLORS[self.color_index]
+
+    def _stylize_point(self, point: Tuple[float, float], gesture_features: Dict[str, object]) -> Tuple[float, float]:
+        cfg = self.EXPRESSION_MODES.get(self.expression_mode, self.EXPRESSION_MODES["Custom"])
+        jitter = float(cfg.get("jitter", 0.0))
+        if jitter <= 1e-6:
+            return point
+        velocity = float(gesture_features.get("velocity", 0.0))
+        scale = 0.45 + min(1.2, velocity * 1.2)
+        jitter_vec = np.random.normal(0.0, jitter * scale, 2)
+        p = np.clip(np.array(point, dtype=np.float32) + jitter_vec, 0.0, 1.0)
+        return (float(p[0]), float(p[1]))
+
+    def _update_metrics_from_point(self, point: Tuple[float, float], elapsed: float):
+        m = self.metric_state
+        m["total_points"] += 1
+        p = np.array(point, dtype=np.float32)
+        m["bbox_min"] = np.minimum(m["bbox_min"], p)
+        m["bbox_max"] = np.maximum(m["bbox_max"], p)
+        m["last_draw_elapsed"] = elapsed
+        if m["last_point"] is not None:
+            delta = p - m["last_point"]
+            dist = float(np.linalg.norm(delta))
+            m["total_distance"] += dist
+            dt = max(1e-3, elapsed - m["last_metric_ts"])
+            speed = dist / dt
+            m["max_speed"] = max(m["max_speed"], speed)
+            m["avg_speed_sum"] += speed
+            m["avg_speed_count"] += 1
+            if m["last_vector"] is not None and dist > 1e-4:
+                v = delta / (dist + 1e-6)
+                angle = float(np.dot(v, m["last_vector"]))
+                if angle < 0.6:
+                    m["direction_changes"] += 1
+                m["last_vector"] = v
+            elif dist > 1e-4:
+                m["last_vector"] = delta / (dist + 1e-6)
+        m["last_point"] = p
+        m["last_metric_ts"] = elapsed
+
+    def _compute_session_metrics(self) -> Dict[str, object]:
+        m = self.metric_state
+        avg_speed = m["avg_speed_sum"] / max(1, m["avg_speed_count"])
+        density_v = m["total_points"] / max(0.1, m["active_draw_time"])
+        box = m["bbox_max"] - m["bbox_min"]
+        expansion_area = float(box[0] * box[1])
+        energy = "low" if avg_speed < 0.03 else "medium" if avg_speed < 0.08 else "high"
+        smoothness = "smooth" if m["direction_changes"] < 18 else "mixed" if m["direction_changes"] < 46 else "jagged"
+        density = "sparse" if density_v < 55 else "moderate" if density_v < 110 else "dense"
+        expansion = "contained" if expansion_area < 0.08 else "balanced" if expansion_area < 0.22 else "expansive"
+        return {
+            "expression_mode": self.expression_mode,
+            "stroke_style": self.stroke_style,
+            "total_points": int(m["total_points"]),
+            "total_strokes": int(max(m["total_strokes"], len(self.completed_strokes))),
+            "total_distance": float(m["total_distance"]),
+            "average_speed": float(avg_speed),
+            "max_speed": float(m["max_speed"]),
+            "direction_changes": int(m["direction_changes"]),
+            "pause_count": int(m["pause_count"]),
+            "active_drawing_time": float(m["active_draw_time"]),
+            "movement_energy": energy,
+            "smoothness": smoothness,
+            "density": density,
+            "expansion": expansion,
+        }
+
+    def _build_reflection(self, metrics: Dict[str, object]) -> Tuple[str, List[str]]:
+        mode = str(metrics.get("expression_mode", "Custom"))
+        energy = str(metrics.get("movement_energy", "medium"))
+        smoothness = str(metrics.get("smoothness", "mixed"))
+        density = str(metrics.get("density", "moderate"))
+        expansion = str(metrics.get("expansion", "balanced"))
+
+        if mode == "Overwhelmed" and energy == "high" and smoothness == "jagged":
+            text = "Your sculpture became fast, dense, and jagged. That may point to pressure or urgency in this moment."
+            q3 = "Does this feel more like stress, frustration, or feeling overloaded?"
+        elif mode == "Calm" and smoothness == "smooth" and energy == "low":
+            text = "Your sculpture moved slowly and smoothly with softer shifts. This can reflect steadiness or a pull toward quiet."
+            q3 = "What helped create that calmer pace for you?"
+        elif mode == "Numb" and density == "sparse":
+            text = "Your sculpture stayed muted and sparse. Rather than forcing one meaning, this may be a quieter or more distant state."
+            q3 = "Does this feel like quiet, tiredness, or distance from the feeling?"
+        elif mode == "Hopeful" and expansion == "expansive":
+            text = "Your sculpture expanded upward and outward. That can reflect possibility, release, or forward motion."
+            q3 = "What part of this feeling do you want to carry forward?"
+        else:
+            text = (
+                f"Your sculpture formed a {density}, {smoothness} pattern with {energy} movement energy. "
+                "It reads like a real-time imprint of how your body wanted to express this moment."
+            )
+            q3 = "What changed most as the sculpture evolved?"
+
+        questions = [
+            "What part of the sculpture feels most true to what you were feeling?",
+            "If this sculpture had a title, what would you call it?",
+            q3,
+        ]
+        return text, questions
+
     def _cycle_brush_color(self):
+        if self.expression_mode != "Custom":
+            self.last_snap_label = "Brush color cycling is available in Custom mode"
+            return
         self.color_index = (self.color_index + 1) % len(self.DRAW_COLORS)
         self.last_snap_label = f"Brush color {self.color_index + 1}"
 
@@ -427,7 +668,7 @@ class MindSculptApp:
         mask = np.zeros((self.PANEL_HEIGHT, self.WORKSPACE_WIDTH), dtype=np.uint8)
         all_strokes = list(self.completed_strokes)
         if len(self.current_stroke) > 2:
-            all_strokes.append({"points": self.current_stroke.copy(), "color": self.DRAW_COLORS[self.color_index]})
+            all_strokes.append({"points": self.current_stroke.copy(), "color": self._active_color()})
 
         if not all_strokes:
             return False
@@ -528,7 +769,11 @@ class MindSculptApp:
     ) -> np.ndarray:
         camera_panel = self._render_camera_panel(frame, gesture_features, elapsed, audio_features)
         workspace_panel = self._render_workspace_panel(elapsed)
-        return np.hstack([camera_panel, workspace_panel])
+        ui = np.hstack([camera_panel, workspace_panel])
+        self._draw_control_overlay(ui)
+        if self.app_state == "summary":
+            self._draw_reflection_overlay(ui)
+        return ui
 
     def _render_camera_panel(
         self,
@@ -714,17 +959,56 @@ class MindSculptApp:
 
         if len(self.current_stroke) > 1:
             points = self._stroke_to_pixels(self.current_stroke, panel.shape[1], panel.shape[0])
-            self._draw_stroke_with_glow(panel, points, self.DRAW_COLORS[self.color_index], 5)
+            self._draw_stroke_with_glow(panel, points, self._active_color(), 5)
 
         if self.last_pointer is not None and panel.shape[1] == self.CAMERA_WIDTH:
             pointer = self._norm_to_pixel(self.last_pointer, panel.shape[1], panel.shape[0])
-            cv2.circle(panel, pointer, 7, self.DRAW_COLORS[self.color_index], -1, cv2.LINE_AA)
+            cv2.circle(panel, pointer, 7, self._active_color(), -1, cv2.LINE_AA)
 
     def _draw_stroke_with_glow(self, panel: np.ndarray, points: List[Tuple[int, int]], color: Tuple[int, int, int], thickness: int):
         poly = np.array(points, dtype=np.int32)
-        glow_color = tuple(int(min(255, c * 0.55 + 75)) for c in color)
-        cv2.polylines(panel, [poly], False, glow_color, thickness + 8, cv2.LINE_AA)
-        cv2.polylines(panel, [poly], False, color, thickness, cv2.LINE_AA)
+        mode_cfg = self.EXPRESSION_MODES.get(self.expression_mode, self.EXPRESSION_MODES["Custom"])
+        glow = float(mode_cfg.get("glow", 1.0))
+        thick_scale = float(mode_cfg.get("thickness", 1.0))
+        style = self.stroke_style
+        base_t = max(1, int(thickness * thick_scale))
+        glow_color = tuple(int(min(255, c * (0.45 + 0.2 * glow) + 70)) for c in color)
+
+        if style == "Thread":
+            offsets = [(-2, -1), (0, 0), (2, 1)]
+            for ox, oy in offsets:
+                shifted = poly + np.array([ox, oy], dtype=np.int32)
+                cv2.polylines(panel, [shifted], False, glow_color, base_t + 2, cv2.LINE_AA)
+                cv2.polylines(panel, [shifted], False, color, 1, cv2.LINE_AA)
+        elif style == "Ribbon":
+            cv2.polylines(panel, [poly], False, glow_color, base_t + 10, cv2.LINE_AA)
+            cv2.polylines(panel, [poly], False, color, base_t + 3, cv2.LINE_AA)
+        elif style == "Glass":
+            overlay = panel.copy()
+            cv2.polylines(overlay, [poly], False, (240, 230, 220), base_t + 8, cv2.LINE_AA)
+            cv2.addWeighted(overlay, 0.28, panel, 0.72, 0, panel)
+            cv2.polylines(panel, [poly], False, color, max(1, base_t), cv2.LINE_AA)
+        elif style == "Smoke":
+            for p in points[::max(1, len(points) // 16)]:
+                cv2.circle(panel, p, 5 + (hash((p[0], p[1])) % 5), glow_color, -1, cv2.LINE_AA)
+            cv2.polylines(panel, [poly], False, color, max(1, base_t), cv2.LINE_AA)
+        elif style == "Crystal":
+            cv2.polylines(panel, [poly], False, glow_color, base_t + 5, cv2.LINE_AA)
+            cv2.polylines(panel, [poly], False, color, max(1, base_t), cv2.LINE_AA)
+            for i in range(1, len(points), 3):
+                p = points[i]
+                cv2.line(panel, p, (p[0] + 4, p[1] - 6), glow_color, 1, cv2.LINE_AA)
+        elif style == "Spark":
+            cv2.polylines(panel, [poly], False, color, max(1, base_t - 1), cv2.LINE_AA)
+            for p in points[::max(1, len(points) // 12)]:
+                cv2.circle(panel, p, 2, (255, 235, 180), -1, cv2.LINE_AA)
+        elif style == "Ink":
+            ink = tuple(int(c * 0.65) for c in color)
+            cv2.polylines(panel, [poly], False, ink, base_t + 8, cv2.LINE_AA)
+            cv2.polylines(panel, [poly], False, color, base_t + 2, cv2.LINE_AA)
+        else:  # Balloon/default
+            cv2.polylines(panel, [poly], False, glow_color, base_t + 8, cv2.LINE_AA)
+            cv2.polylines(panel, [poly], False, color, base_t, cv2.LINE_AA)
 
     def _stroke_to_pixels(self, stroke: List[Tuple[float, float]], width: int, height: int) -> List[Tuple[int, int]]:
         return [self._norm_to_pixel(point, width, height) for point in stroke]
@@ -742,14 +1026,11 @@ class MindSculptApp:
         overlay = panel.copy()
         cv2.rectangle(overlay, (0, 0), (self.CAMERA_WIDTH, 110), (22, 24, 30), -1)
         cv2.addWeighted(overlay, 0.52, panel, 0.48, 0, panel)
-        cv2.putText(panel, "MADE WITH CLAUDE CODE", (24, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.48, self.UI_TEXT, 1)
-        cv2.putText(panel, " ", (250, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.48, self.UI_ACCENT, 1)
-        self._draw_button(panel, (24, 46, 140, 34), "SAVE DRAWING (P)")
-        self._draw_button(panel, (176, 46, 140, 34), "CLEAR (C)")
-        self._draw_button(panel, (328, 46, 170, 34), "VIEW DESIGNS (V)")
+        cv2.putText(panel, "MINDSCULPT", (24, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, self.UI_TEXT, 2)
+        cv2.putText(panel, "Turn feeling into form.", (170, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (190, 198, 212), 1)
         cv2.putText(panel, f"T {elapsed:05.1f}s", (520, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.58, self.UI_TEXT, 1)
-        cv2.putText(panel, "Open palm 3s = 3D/layer", (640, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.54, self.UI_TEXT, 1)
-        cv2.putText(panel, "Thumbs up hold: switch color/mode (2 hands = reverse mode)", (420, 93), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (198, 204, 214), 1)
+        cv2.putText(panel, f"Mode {self.expression_mode} | Style {self.stroke_style}", (640, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.52, self.UI_TEXT, 1)
+        cv2.putText(panel, "Creative reflection tool only. Not diagnosis, therapy, or medical advice.", (420, 93), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (198, 204, 214), 1)
 
         for idx, color in enumerate(self.DRAW_COLORS):
             x = 24 + idx * 32
@@ -780,9 +1061,9 @@ class MindSculptApp:
         elif self.layer_capture_mode:
             title = "LAYER DRAW MODE"
         subtitle = self.last_snap_label
-        controls = "Gesture-first: thumbs up cycles control mode, pinch manipulates, fist hold clears."
+        controls = "Pinch to draw in 3D space, open palm 3s to build layers, fist hold resets."
         if not self.object_mode:
-            controls = "Point draws, thumbs up hold cycles color, open palm 3s builds 3D/layer."
+            controls = "Movement controls expression: speed, sharp turns, and spread reshape your strokes live."
         if self.gallery_mode:
             controls = "Press V to go back to canvas"
 
@@ -798,6 +1079,79 @@ class MindSculptApp:
         x, y, w, h = rect
         cv2.rectangle(panel, (x, y), (x + w, y + h), self.UI_BORDER, 1, cv2.LINE_AA)
         cv2.putText(panel, label, (x + 10, y + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.46, self.UI_TEXT, 1)
+
+    def _draw_control_overlay(self, ui: np.ndarray):
+        overlay = ui.copy()
+        cv2.rectangle(overlay, (14, 12), (954, 136), (24, 28, 36), -1)
+        cv2.addWeighted(overlay, 0.55, ui, 0.45, 0, ui)
+        self._draw_button(ui, self.ui_buttons["start"], "Start Reflection")
+        self._draw_button(ui, self.ui_buttons["finish"], "Finish Reflection")
+        self._draw_button(ui, self.ui_buttons["reset"], "Reset Sculpture")
+        self._draw_button(ui, self.ui_buttons["mode_prev"], "<")
+        self._draw_button(ui, self.ui_buttons["mode_next"], ">")
+        self._draw_button(ui, self.ui_buttons["style_prev"], "<")
+        self._draw_button(ui, self.ui_buttons["style_next"], ">")
+        cv2.putText(ui, f"Expression Mode: {self.expression_mode}", (676, 69), cv2.FONT_HERSHEY_SIMPLEX, 0.52, self.UI_TEXT, 1)
+        cv2.putText(ui, f"Stroke Style: {self.stroke_style}", (676, 112), cv2.FONT_HERSHEY_SIMPLEX, 0.52, self.UI_TEXT, 1)
+
+    def _draw_landing_overlay(self, ui: np.ndarray):
+        overlay = ui.copy()
+        cv2.rectangle(overlay, (220, 150), (1700, 500), (16, 20, 28), -1)
+        cv2.addWeighted(overlay, 0.74, ui, 0.26, 0, ui)
+        cv2.putText(ui, "MindSculpt", (280, 220), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (245, 245, 245), 3)
+        cv2.putText(ui, "Turn feeling into form.", (282, 262), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (213, 216, 224), 2)
+        cv2.putText(ui, "Use your hand to create a living 3D expression of what you're feeling.", (282, 318), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (205, 210, 218), 1)
+        cv2.putText(ui, "This is not a diagnosis or therapy tool. It is a creative reflection space.", (282, 352), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (205, 210, 218), 1)
+        cv2.putText(ui, "MindSculpt is a reflective creative tool. It does not diagnose, treat, or replace professional care.", (282, 392), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (190, 198, 208), 1)
+
+    def _draw_reflection_overlay(self, ui: np.ndarray):
+        overlay = ui.copy()
+        cv2.rectangle(overlay, (1080, 140), (1880, 520), (18, 22, 30), -1)
+        cv2.addWeighted(overlay, 0.78, ui, 0.22, 0, ui)
+        cv2.putText(ui, "Reflection Panel", (1112, 176), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (236, 236, 236), 2)
+        y = 208
+        for line in self._reflection_lines():
+            cv2.putText(ui, line, (1112, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (210, 214, 222), 1)
+            y += 24
+
+    def _reflection_lines(self) -> List[str]:
+        data = self.session_summary_data or {}
+        lines = [
+            f"Mode: {data.get('expression_mode', self.expression_mode)}",
+            f"Style: {data.get('stroke_style', self.stroke_style)}",
+            f"Movement Energy: {data.get('movement_energy', '-')}",
+            f"Smoothness: {data.get('smoothness', '-')}",
+            f"Density: {data.get('density', '-')}",
+            f"Expansion: {data.get('expansion', '-')}",
+            f"Strokes: {data.get('total_strokes', 0)} | Points: {data.get('total_points', 0)}",
+            "",
+            "Reflection:",
+        ]
+        if self.reflection_text:
+            for chunk in self._wrap_text(self.reflection_text, 64):
+                lines.append(chunk)
+        if self.reflection_questions:
+            lines.append("")
+            lines.append("Questions:")
+            for q in self.reflection_questions[:3]:
+                for chunk in self._wrap_text(f"- {q}", 62):
+                    lines.append(chunk)
+        return lines
+
+    def _wrap_text(self, text: str, width: int) -> List[str]:
+        words = text.split()
+        if not words:
+            return [""]
+        lines: List[str] = []
+        current = words[0]
+        for w in words[1:]:
+            if len(current) + 1 + len(w) <= width:
+                current += " " + w
+            else:
+                lines.append(current)
+                current = w
+        lines.append(current)
+        return lines
 
     def _draw_state_bars(self, panel: np.ndarray, start_y: int):
         labels = [
@@ -823,7 +1177,27 @@ class MindSculptApp:
             self.running = False
             return False
 
-        # Keyboard is intentionally minimized; gestures are the primary controls.
+        if key in (ord("s"), ord("S")):
+            self._start_reflection()
+            return True
+
+        if key in (ord("f"), ord("F")):
+            self._finish_reflection()
+            return True
+
+        if key == ord("["):
+            self._cycle_expression_mode(-1)
+            return True
+        if key == ord("]"):
+            self._cycle_expression_mode(1)
+            return True
+        if key == ord(";"):
+            self._cycle_stroke_style(-1)
+            return True
+        if key == ord("'"):
+            self._cycle_stroke_style(1)
+            return True
+
         if key in (ord("c"), ord("C")):
             self._clear_canvas("Canvas cleared")
             return True
@@ -834,7 +1208,7 @@ class MindSculptApp:
             return True
 
         if key in (ord("p"), ord("P")):
-            self.last_snap_label = "Save is automatic on full clear"
+            self.last_snap_label = "Start with S, finish with F, reset with C"
             return True
 
         if key in (32, 13):
@@ -880,6 +1254,9 @@ class MindSculptApp:
             "object_mode": bool(self.object_mode),
             "brush_color_index": int(self.color_index),
             "brush_color_bgr": list(self.DRAW_COLORS[self.color_index]),
+            "expression_mode": self.expression_mode,
+            "stroke_style": self.stroke_style,
+            "summary_metrics": self.session_summary_data,
         }
         with meta_path.open("w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2)
@@ -904,28 +1281,28 @@ class MindSculptApp:
         if not self.headless:
             cv2.destroyAllWindows()
 
-        summary = self.session_manager.end_session(self.current_emotional_state, duration=elapsed)
-        arc_data = self.session_manager.get_session_arc_data()
+        summary = None
+        if self.session_manager.current_session_id is not None:
+            summary = self.session_manager.end_session(self.current_emotional_state, duration=elapsed)
 
         print("\n" + "=" * 56)
         print("Session Summary")
         print("=" * 56)
-        print(f"Duration: {summary.duration:.1f}s")
-        print(f"Trend: {summary.trend}")
-        print(
-            f"Final state: agitation={summary.end_agitation:.2f}, openness={summary.end_openness:.2f}, "
-            f"chaos={summary.end_chaos:.2f}, withdrawal={summary.end_withdrawal:.2f}"
-        )
-
-        print("\n--- Claude's Reflection ---")
-        if self.claude.is_available():
-            response = self.claude.reflect_on_session(arc_data, summary.to_dict())
-            print(response.reflection)
-            print(response.question)
-            summary.reflection = response.reflection
-            summary.question = response.question
+        if self.session_summary_data:
+            print(f"Duration: {elapsed:.1f}s")
+            print(f"Mode: {self.session_summary_data.get('expression_mode')} | Style: {self.session_summary_data.get('stroke_style')}")
+            print(f"Energy: {self.session_summary_data.get('movement_energy')} | Smoothness: {self.session_summary_data.get('smoothness')}")
+            print(f"Density: {self.session_summary_data.get('density')} | Expansion: {self.session_summary_data.get('expansion')}")
+            print("\n--- Reflection ---")
+            print(self.reflection_text or "No reflection generated.")
+            for q in self.reflection_questions[:2]:
+                print(q)
+        elif summary is not None:
+            print(f"Duration: {summary.duration:.1f}s")
+            print(f"Trend: {summary.trend}")
+            print("No custom reflection session was finished.")
         else:
-            print("Claude API not available. Configure ANTHROPIC_API_KEY for reflections.")
+            print("No reflection session started.")
 
         print("=" * 56)
         print("Session saved.")
