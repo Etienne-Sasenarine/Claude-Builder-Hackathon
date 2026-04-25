@@ -134,6 +134,31 @@ def _movement_desc(energy: str, smoothness: str, density: str, expansion: str) -
     return ", ".join(parts) if parts else "moderate"
 
 
+def _style_desc(style: str, metrics: Dict) -> str:
+    avg_stroke = float(metrics.get("averageStrokeLength", 0.0))
+    total_strokes = int(metrics.get("totalStrokes", 0))
+    style = style.lower()
+    if style == "thread":
+        return "Thread-like lines made the drawing feel wiry and connective."
+    if style == "ribbon":
+        return "Ribbon-like strokes gave the drawing a sweeping, continuous feel."
+    if style == "glass":
+        return "The glass style gave the drawing a sharper, more delicate edge."
+    if style == "smoke":
+        return "The smoke style made the drawing feel diffused and harder to pin down."
+    if style == "crystal":
+        return "The crystal style emphasized facets and hard turns in the form."
+    if style == "spark":
+        return "The spark style made the drawing feel bright, flickering, and alert."
+    if style == "ink":
+        return "The ink style made the marks feel direct and committed."
+    if avg_stroke > 0.28:
+        return "Longer strokes gave the drawing a more continuous, committed shape."
+    if total_strokes >= 12:
+        return "Many shorter strokes made the drawing feel layered and cumulative."
+    return "The chosen drawing style shaped how the feeling came across on screen."
+
+
 def get_prompt_reflection(
     prompt: Dict, metrics: Dict
 ) -> Tuple[str, str, List[str]]:
@@ -148,7 +173,9 @@ def get_prompt_reflection(
     smoothness = str(metrics.get("smoothness", "mixed"))
     density = str(metrics.get("density", "moderate"))
     expansion = str(metrics.get("expansion", "balanced"))
+    stroke_style = str(metrics.get("strokeStyle", "balloon"))
     desc = _movement_desc(energy, smoothness, density, expansion)
+    style_desc = _style_desc(stroke_style, metrics)
 
     if mood == "anger":
         if energy == "high" and smoothness == "jagged":
@@ -351,7 +378,7 @@ def get_prompt_reflection(
             "That movement may reflect something about how this feels right now."
         )
 
-    reflection = body + " Does that fit what you were trying to express?"
+    reflection = f"{body} {style_desc} Does that fit what you were trying to express?"
     questions = _get_questions(mood, energy, smoothness, expansion)
     return title, reflection, questions
 
@@ -431,11 +458,13 @@ def get_session_summary(completed_prompts: List[Dict]) -> Tuple[str, str]:
     smoothnesses = [p["metrics"].get("smoothness", "mixed") for p in completed_prompts]
     densities = [p["metrics"].get("density", "moderate") for p in completed_prompts]
     expansions = [p["metrics"].get("expansion", "balanced") for p in completed_prompts]
+    stroke_styles = [str(p["metrics"].get("strokeStyle", "balloon")) for p in completed_prompts]
 
     dom_energy = max(set(energies), key=energies.count)
     dom_smooth = max(set(smoothnesses), key=smoothnesses.count)
     dom_density = max(set(densities), key=densities.count)
     dom_expansion = max(set(expansions), key=expansions.count)
+    dom_style = max(set(stroke_styles), key=stroke_styles.count)
 
     prompt_names = [p["prompt"].get("text", "a prompt") for p in completed_prompts]
     if n <= 3:
@@ -493,6 +522,14 @@ def get_session_summary(completed_prompts: List[Dict]) -> Tuple[str, str]:
             "What surprised you most about how you drew?"
         )
 
+    insight = (
+        _style_desc(
+            dom_style,
+            {"totalStrokes": sum(int(p["metrics"].get("totalStrokes", 0)) for p in completed_prompts)},
+        )
+        + " "
+        + insight
+    )
     plural = "prompts" if n > 1 else "prompt"
     summary = (
         f"Across {n} {plural} — {prompt_list} — "

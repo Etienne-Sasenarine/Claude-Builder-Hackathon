@@ -53,6 +53,7 @@ class GestureAnalyzer:
         self.velocity_history = deque(maxlen=self.WINDOW_SIZE)
         self.openness_history = deque(maxlen=self.WINDOW_SIZE)
         self.hand_state_history = deque(maxlen=6)
+        self.hand_score_history = deque(maxlen=6)
 
         self.prev_landmarks = None
         self.prev_timestamp = None
@@ -201,12 +202,15 @@ class GestureAnalyzer:
 
         finger_states = self._get_finger_states(primary_landmarks, primary_label)
         extended_count = sum(1 for value in finger_states.values() if value)
-        is_pinching = self._is_pinching(primary_landmarks)
+        hand_metrics = self._get_hand_shape_metrics(primary_landmarks, finger_states)
+        is_pinching = self._is_pinching(primary_landmarks, hand_metrics["palm_scale"])
         is_pointing = finger_states["index"] and not (
             finger_states["middle"] or finger_states["ring"] or finger_states["pinky"]
         )
-        is_open_palm = extended_count >= 4
-        is_fist = extended_count <= 1 and not is_pinching and not is_pointing
+        open_palm_score = self._open_palm_score(hand_metrics, extended_count, is_pinching, is_pointing)
+        fist_score = self._fist_score(hand_metrics, extended_count, is_pinching, is_pointing)
+        is_open_palm = open_palm_score >= 0.58
+        is_fist = fist_score >= 0.62
         is_thumbs_up = self._is_thumbs_up(primary_landmarks, finger_states)
 
         pointer_pos = None
@@ -231,8 +235,17 @@ class GestureAnalyzer:
         self.prev_landmarks = primary_landmarks
         self.prev_timestamp = timestamp
 
-        raw_state = self._classify_hand_state(is_pointing, is_open_palm, is_pinching, is_fist, is_thumbs_up)
-        stable_state = self._smooth_hand_state(raw_state)
+        raw_state, raw_score = self._classify_hand_state(
+            is_pointing,
+            is_open_palm,
+            is_pinching,
+            is_fist,
+            is_thumbs_up,
+            open_palm_score,
+            fist_score,
+            hand_metrics,
+        )
+        stable_state = self._smooth_hand_state(raw_state, raw_score)
 
         return {
             "velocity": float(np.clip(velocity, 0.0, 1.0)),
@@ -249,6 +262,9 @@ class GestureAnalyzer:
             "is_thumbs_up": stable_state == "thumbs_up",
             "hand_state": stable_state,
             "raw_hand_state": raw_state,
+            "gesture_confidence": float(np.clip(raw_score, 0.0, 1.0)),
+            "open_palm_score": float(np.clip(open_palm_score, 0.0, 1.0)),
+            "fist_score": float(np.clip(fist_score, 0.0, 1.0)),
             "hand_count": len(hand_entries),
         }
 
@@ -319,17 +335,37 @@ class GestureAnalyzer:
         return 1.0 - min(avg_distance / 0.5, 1.0)
 
     def _get_finger_states(self, landmarks: np.ndarray, handedness: str) -> Dict[str, bool]:
-        thumb_open = landmarks[4][0] > landmarks[3][0] if handedness == "Right" else landmarks[4][0] < landmarks[3][0]
+        palm_scale = self._palm_scale(landmarks)
+        thumb_tip = landmarks[4][:2]
+        thumb_ip = landmarks[3][:2]
+        thumb_mcp = landmarks[2][:2]
+        index_mcp = landmarks[5][:2]
+        thumb_open = (
+            np.linalg.norm(thumb_tip - index_mcp) > palm_scale * 0.42
+            and np.linalg.norm(thumb_tip - thumb_mcp) > np.linalg.norm(thumb_ip - thumb_mcp) * 1.05
+        )
+
+        def finger_extended(tip_idx: int, pip_idx: int, mcp_idx: int) -> bool:
+            tip = landmarks[tip_idx][:2]
+            pip = landmarks[pip_idx][:2]
+            mcp = landmarks[mcp_idx][:2]
+            palm = self._get_palm_center(landmarks)[:2]
+            return bool(
+                tip[1] < pip[1] - palm_scale * 0.08
+                and np.linalg.norm(tip - palm) > np.linalg.norm(pip - palm) * 1.08
+                and np.linalg.norm(tip - mcp) > palm_scale * 0.55
+            )
+
         return {
             "thumb": bool(thumb_open),
-            "index": bool(landmarks[8][1] < landmarks[6][1]),
-            "middle": bool(landmarks[12][1] < landmarks[10][1]),
-            "ring": bool(landmarks[16][1] < landmarks[14][1]),
-            "pinky": bool(landmarks[20][1] < landmarks[18][1]),
+            "index": finger_extended(8, 6, 5),
+            "middle": finger_extended(12, 10, 9),
+            "ring": finger_extended(16, 14, 13),
+            "pinky": finger_extended(20, 18, 17),
         }
 
-    def _is_pinching(self, landmarks: np.ndarray) -> bool:
-        return np.linalg.norm(landmarks[4][:2] - landmarks[8][:2]) < 0.05
+    def _is_pinching(self, landmarks: np.ndarray, palm_scale: float) -> bool:
+        return np.linalg.norm(landmarks[4][:2] - landmarks[8][:2]) < max(0.035, palm_scale * 0.33)
 
     def _is_thumbs_up(self, landmarks: np.ndarray, finger_states: Dict[str, bool]) -> bool:
         fingers_folded = not finger_states["index"] and not finger_states["middle"] and not finger_states["ring"] and not finger_states["pinky"]
@@ -358,28 +394,121 @@ class GestureAnalyzer:
         is_pinching: bool,
         is_fist: bool,
         is_thumbs_up: bool,
-    ) -> str:
+        open_palm_score: float,
+        fist_score: float,
+        hand_metrics: Dict[str, float],
+    ) -> Tuple[str, float]:
         if is_pinching:
-            return "pinch"
+            return "pinch", 0.95
         if is_thumbs_up:
-            return "thumbs_up"
+            return "thumbs_up", 0.88
         if is_pointing:
-            return "point"
+            return "point", float(np.clip(hand_metrics["index_lead"], 0.0, 1.0))
         if is_open_palm:
-            return "open_palm"
+            return "open_palm", open_palm_score
         if is_fist:
-            return "fist"
-        return "tracking"
+            return "fist", fist_score
+        return "tracking", 0.2
 
-    def _smooth_hand_state(self, state: str) -> str:
+    def _smooth_hand_state(self, state: str, score: float) -> str:
         self.hand_state_history.append(state)
+        self.hand_score_history.append(score)
         counts: Dict[str, int] = {}
         for item in self.hand_state_history:
             counts[item] = counts.get(item, 0) + 1
         candidate = max(counts.items(), key=lambda pair: pair[1])[0]
-        if counts[candidate] >= 3:
+        candidate_scores = [
+            s for item, s in zip(self.hand_state_history, self.hand_score_history)
+            if item == candidate
+        ]
+        mean_score = float(np.mean(candidate_scores)) if candidate_scores else 0.0
+        if counts[candidate] >= 3 and mean_score >= 0.55:
             self.stable_hand_state = candidate
+        elif state == self.stable_hand_state and score >= 0.48:
+            self.stable_hand_state = state
+        elif candidate == "tracking" and counts[candidate] >= 4:
+            self.stable_hand_state = "tracking"
         return self.stable_hand_state
+
+    def _palm_scale(self, landmarks: np.ndarray) -> float:
+        wrist = landmarks[0][:2]
+        middle_mcp = landmarks[9][:2]
+        index_mcp = landmarks[5][:2]
+        pinky_mcp = landmarks[17][:2]
+        return float(
+            max(
+                0.08,
+                0.5 * np.linalg.norm(wrist - middle_mcp) + 0.5 * np.linalg.norm(index_mcp - pinky_mcp),
+            )
+        )
+
+    def _get_hand_shape_metrics(self, landmarks: np.ndarray, finger_states: Dict[str, bool]) -> Dict[str, float]:
+        palm_center = self._get_palm_center(landmarks)[:2]
+        palm_scale = self._palm_scale(landmarks)
+        tip_indices = {"index": 8, "middle": 12, "ring": 16, "pinky": 20}
+        mcp_indices = {"index": 5, "middle": 9, "ring": 13, "pinky": 17}
+        fingertip_distances = []
+        curl_values = []
+        for name, tip_idx in tip_indices.items():
+            tip = landmarks[tip_idx][:2]
+            mcp = landmarks[mcp_indices[name]][:2]
+            tip_to_palm = np.linalg.norm(tip - palm_center) / palm_scale
+            fingertip_distances.append(tip_to_palm)
+            curl_values.append(np.linalg.norm(tip - mcp) / palm_scale)
+        finger_spread = float(np.mean([
+            np.linalg.norm(landmarks[8][:2] - landmarks[12][:2]),
+            np.linalg.norm(landmarks[12][:2] - landmarks[16][:2]),
+            np.linalg.norm(landmarks[16][:2] - landmarks[20][:2]),
+        ]) / palm_scale)
+        index_tip = landmarks[8][:2]
+        middle_tip = landmarks[12][:2]
+        ring_tip = landmarks[16][:2]
+        index_lead = (
+            np.linalg.norm(index_tip - palm_center)
+            - 0.5 * (np.linalg.norm(middle_tip - palm_center) + np.linalg.norm(ring_tip - palm_center))
+        ) / palm_scale
+        return {
+            "palm_scale": palm_scale,
+            "avg_tip_distance": float(np.mean(fingertip_distances)),
+            "avg_curl": float(np.mean(curl_values)),
+            "finger_spread": float(finger_spread),
+            "index_lead": float(np.clip(index_lead / 0.45, 0.0, 1.0)),
+            "extended_non_thumb": float(sum(
+                1 for name in ("index", "middle", "ring", "pinky") if finger_states[name]
+            )),
+        }
+
+    def _open_palm_score(
+        self,
+        hand_metrics: Dict[str, float],
+        extended_count: int,
+        is_pinching: bool,
+        is_pointing: bool,
+    ) -> float:
+        if is_pinching or is_pointing:
+            return 0.0
+        score = (
+            min(1.0, hand_metrics["avg_tip_distance"] / 1.0) * 0.42
+            + min(1.0, hand_metrics["finger_spread"] / 0.42) * 0.24
+            + min(1.0, extended_count / 5.0) * 0.34
+        )
+        return float(np.clip(score, 0.0, 1.0))
+
+    def _fist_score(
+        self,
+        hand_metrics: Dict[str, float],
+        extended_count: int,
+        is_pinching: bool,
+        is_pointing: bool,
+    ) -> float:
+        if is_pinching or is_pointing:
+            return 0.0
+        folded_bonus = 1.0 - min(1.0, extended_count / 4.0)
+        compact_bonus = 1.0 - min(1.0, hand_metrics["avg_tip_distance"] / 0.7)
+        curl_bonus = 1.0 - min(1.0, hand_metrics["avg_curl"] / 0.9)
+        spread_bonus = 1.0 - min(1.0, hand_metrics["finger_spread"] / 0.3)
+        score = 0.34 * folded_bonus + 0.28 * compact_bonus + 0.24 * curl_bonus + 0.14 * spread_bonus
+        return float(np.clip(score, 0.0, 1.0))
 
     def _process_fallback(self, frame: np.ndarray, timestamp: float) -> Optional[Dict[str, float]]:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

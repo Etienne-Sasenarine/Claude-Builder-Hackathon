@@ -100,6 +100,8 @@ class MindSculptApp:
         self.last_snap_label = "Open palm to freeze"
         self.open_palm_start_time = None
         self.last_open_palm_freeze = 0.0
+        self.open_palm_navigation_start = None
+        self.last_open_palm_navigation = 0.0
         self.last_pinch_pos = None
         self.fist_start_time = None
         self.last_fist_clear_time = 0.0
@@ -177,6 +179,8 @@ class MindSculptApp:
                 # MediaPipe video-mode timestamps must be strictly monotonic across the whole app run.
                 gesture_features = self.gesture_analyzer.process_frame(frame, runtime_elapsed)
 
+            if gesture_features:
+                self._update_gesture_navigation(gesture_features, elapsed)
             if self.app_state == "reflecting" and gesture_features:
                 self._update_drawing(gesture_features, elapsed)
                 self._update_object_interaction(gesture_features, elapsed)
@@ -324,8 +328,12 @@ class MindSculptApp:
             self.metrics_tracker.mark_fist()
             if self.fist_start_time is None:
                 self.fist_start_time = elapsed
-            elif elapsed - self.fist_start_time >= 1.6 and elapsed - self.last_fist_clear_time >= 1.5:
-                self._clear_canvas("Fist hold cleared canvas", advance_prompt=True)
+            elif (
+                self._has_prompt_ready_object()
+                and elapsed - self.fist_start_time >= 1.25
+                and elapsed - self.last_fist_clear_time >= 1.5
+            ):
+                self._finish_prompt_from_gesture()
                 self.last_fist_clear_time = elapsed
                 self.fist_start_time = None
             return
@@ -336,7 +344,7 @@ class MindSculptApp:
             self.metrics_tracker.mark_open_palm()
             if self.open_palm_start_time is None:
                 self.open_palm_start_time = elapsed
-            elif elapsed - self.open_palm_start_time >= 3.0 and elapsed - self.last_open_palm_freeze >= 1.5:
+            elif elapsed - self.open_palm_start_time >= 1.9 and elapsed - self.last_open_palm_freeze >= 1.5:
                 if self.object_mode:
                     self.object_mode = False
                     self.layer_capture_mode = True
@@ -352,7 +360,7 @@ class MindSculptApp:
                         if len(self.object_layers) > 1:
                             self.last_snap_label = f"Layer {len(self.object_layers)} added"
                         else:
-                            self.last_snap_label = "Open palm built 3D object"
+                            self.last_snap_label = "Open palm built 3D object. Make a fist to finish this prompt."
                         self.last_open_palm_freeze = elapsed
                         print("Open palm held. Converted sketch to 3D object.")
                         self.completed_strokes.clear()
@@ -364,7 +372,7 @@ class MindSculptApp:
                         self.last_snap_label = "Draw more before freezing"
                         self.last_open_palm_freeze = elapsed
                 else:
-                    self.last_snap_label = "Draw a layer first, then hold open palm 3s"
+                    self.last_snap_label = "Draw a layer first, then hold open palm to build 3D"
                     self.last_open_palm_freeze = elapsed
                 self.open_palm_start_time = None
         else:
@@ -504,6 +512,15 @@ class MindSculptApp:
         self._setup_metric_state()
         self.metrics_tracker.start(0.0)
         self.session_start_time = time.time()
+        self.completed_strokes.clear()
+        self.current_stroke.clear()
+        self.current_stroke_speeds.clear()
+        self.object_mode = False
+        self.object_data = None
+        self.object_layers.clear()
+        self.layer_capture_mode = False
+        self.sketch_dirty = False
+        self.last_pointer = None
 
         # Reset live color state
         self.live_speed_ema = 0.0
@@ -511,6 +528,9 @@ class MindSculptApp:
         self.live_draw_density = 0.0
         self.live_is_paused = False
         self.live_pause_start = 0.0
+        self.open_palm_navigation_start = None
+        self.open_palm_start_time = None
+        self.fist_start_time = None
 
         prompt_display = self.current_prompt["text"]
         n_total = len(self.prompts_queue)
@@ -539,6 +559,7 @@ class MindSculptApp:
 
         self.reflection_text = f"{title}: {reflection}"
         self.reflection_questions = questions
+        self.object_mode = False
 
         prompts_done = len(self.completed_prompts)
         remaining = len(self.prompts_queue) - prompts_done
@@ -546,7 +567,7 @@ class MindSculptApp:
             self.app_state = "summary"
             self.last_snap_label = (
                 f"Prompt {prompts_done}/{len(self.prompts_queue)} done. "
-                f"{remaining} remaining. Press S or N for next."
+                f"{remaining} remaining. Open palm for next prompt."
             )
         else:
             # All prompts complete — generate overall session summary
@@ -554,7 +575,7 @@ class MindSculptApp:
             self.session_summary_title = sum_title
             self.session_summary_text = sum_text
             self.app_state = "session_summary"
-            self.last_snap_label = "Session complete. Press S to start a new session."
+            self.last_snap_label = "Session complete. Open palm to start a new session."
 
     def _cycle_expression_mode(self, direction: int):
         keys = mode_names()
@@ -744,6 +765,38 @@ class MindSculptApp:
 
         if advance_prompt and had_3d_drawing:
             self._start_reflection()
+
+    def _has_prompt_ready_object(self) -> bool:
+        return self.app_state == "reflecting" and (
+            self.object_data is not None or bool(self.object_layers) or self.object_mode
+        )
+
+    def _finish_prompt_from_gesture(self):
+        self.last_snap_label = "Prompt captured from 3D form"
+        self.completed_strokes.clear()
+        self.current_stroke.clear()
+        self.current_stroke_speeds.clear()
+        self.last_pointer = None
+        self.sketch_dirty = False
+        self._finish_reflection()
+
+    def _update_gesture_navigation(self, gesture_features: Dict[str, object], elapsed: float):
+        is_open_palm = bool(gesture_features.get("is_open_palm"))
+        if self.app_state not in ("summary", "session_summary"):
+            self.open_palm_navigation_start = None
+            return
+        if is_open_palm:
+            if self.open_palm_navigation_start is None:
+                self.open_palm_navigation_start = elapsed
+            elif (
+                elapsed - self.open_palm_navigation_start >= 0.9
+                and elapsed - self.last_open_palm_navigation >= 1.3
+            ):
+                self._start_reflection()
+                self.last_open_palm_navigation = elapsed
+                self.open_palm_navigation_start = None
+        else:
+            self.open_palm_navigation_start = None
 
     def _build_object_from_strokes(self) -> bool:
         mask = np.zeros((self.PANEL_HEIGHT, self.WORKSPACE_WIDTH), dtype=np.uint8)
@@ -1132,8 +1185,41 @@ class MindSculptApp:
 
     def _draw_workspace_hud(self, panel: np.ndarray):
         overlay = panel.copy()
-        cv2.rectangle(overlay, (0, 0), (self.WORKSPACE_WIDTH, 110), (14, 16, 22), -1)
+        cv2.rectangle(overlay, (0, 0), (self.WORKSPACE_WIDTH, 150), (14, 16, 22), -1)
         cv2.addWeighted(overlay, 0.5, panel, 0.5, 0, panel)
+
+        if self.gallery_mode:
+            cv2.putText(panel, "ALL DESIGNS", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
+            cv2.putText(panel, self.last_snap_label, (24, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (210, 210, 210), 1)
+            cv2.putText(panel, "Press V to go back to canvas", (24, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (195, 215, 240), 1)
+            return
+
+        status_y = 92
+        if self.current_prompt and self.app_state in ("reflecting", "summary"):
+            prompt_text = self.current_prompt["text"]
+            n_total = len(self.prompts_queue)
+            counter_label = f"Prompt {self.prompt_number} of {n_total}"
+            prompt_lines = self._wrap_text(prompt_text, 34)
+            y = 36
+            for line in prompt_lines[:2]:
+                cv2.putText(panel, line, (24, y), cv2.FONT_HERSHEY_SIMPLEX, 0.82, self.UI_ACCENT, 2)
+                y += 28
+            cv2.putText(panel, counter_label, (24, y + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (180, 200, 220), 1)
+            status_y = y + 28
+        elif self.layer_capture_mode:
+            cv2.putText(panel, "LAYER DRAW MODE", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
+        elif self.object_mode:
+            cv2.putText(panel, "YOUR DESIGN", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
+        else:
+            cv2.putText(panel, "CANVAS", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
+
+        for idx, line in enumerate(self._wrap_text(self.last_snap_label, 56)[:2]):
+            cv2.putText(panel, line, (24, status_y + idx * 22), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (195, 215, 240), 1)
+
+        if self.object_mode and not self.gallery_mode:
+            cv2.putText(panel, f"Mode: {self.object_control_mode.upper()} | Layers: {len(self.object_layers)}", (640, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.62, self.UI_TEXT, 1)
+
+        return
 
         if self.gallery_mode:
             cv2.putText(panel, "ALL DESIGNS", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
