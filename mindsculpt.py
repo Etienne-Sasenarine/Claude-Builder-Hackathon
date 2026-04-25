@@ -3,7 +3,9 @@ MindSculpt - Live air canvas with snap-to-3D conversion.
 """
 
 import argparse
+import json
 import time
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from bootstrap import ensure_user_site_on_path
@@ -35,7 +37,16 @@ class MindSculptApp:
         (152, 251, 152),
         (255, 228, 181),
         (221, 160, 221),
+        (108, 223, 255),
+        (255, 214, 120),
+        (255, 129, 174),
+        (182, 150, 255),
+        (180, 255, 212),
     ]
+    UI_BG = (18, 20, 24)
+    UI_BORDER = (112, 118, 128)
+    UI_TEXT = (212, 216, 224)
+    UI_ACCENT = (255, 178, 92)
 
     def __init__(
         self,
@@ -83,8 +94,14 @@ class MindSculptApp:
 
         self.object_mode = False
         self.object_data: Optional[Dict[str, object]] = None
+        self.object_layers: List[Dict[str, object]] = []
         self.object_rotation = np.array([0.45, -0.2, 0.0], dtype=np.float32)
+        self.object_pan = np.array([0.0, 0.0], dtype=np.float32)
         self.object_zoom = 1.0
+        self.object_control_mode = "rotate"
+        self.object_rotation_velocity = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        self.object_pan_velocity = np.array([0.0, 0.0], dtype=np.float32)
+        self.object_zoom_velocity = 0.0
         self.snap_flash_until = 0.0
         self.last_snap_label = "Open palm to freeze"
         self.open_palm_start_time = None
@@ -95,6 +112,12 @@ class MindSculptApp:
         self.sketch_dirty = False
         self.thumbs_up_start_time = None
         self.last_new_gesture_time = 0.0
+        self.gallery_mode = False
+        self.saved_designs: List[Dict[str, str]] = []
+        self.export_dir = Path(__file__).resolve().parent / "saved_designs"
+        self.export_dir.mkdir(parents=True, exist_ok=True)
+        self.last_gesture_command_time = 0.0
+        self.gesture_command_cooldown = 1.0
 
     def start(self):
         print("=" * 56)
@@ -142,6 +165,7 @@ class MindSculptApp:
             if gesture_features:
                 self._update_drawing(gesture_features)
                 self._update_object_interaction(gesture_features, elapsed)
+            self._apply_object_dynamics()
             self.session_manager.take_snapshot(self.current_emotional_state, elapsed)
 
             if not self.headless:
@@ -206,11 +230,6 @@ class MindSculptApp:
         self.current_emotional_state = self.emotion_fusion.predict_from_dict(gesture_base, audio_base)
 
     def _update_drawing(self, gesture_features: Dict[str, object]):
-        if self.object_mode:
-            self.current_stroke.clear()
-            self.last_pointer = None
-            return
-
         pointer_norm = gesture_features.get("pointer_norm")
         is_drawing = bool(gesture_features.get("is_drawing")) and pointer_norm is not None
 
@@ -248,18 +267,17 @@ class MindSculptApp:
         is_pinching = bool(gesture_features.get("is_pinching"))
         is_fist = bool(gesture_features.get("is_fist"))
         is_thumbs_up = bool(gesture_features.get("is_thumbs_up"))
+        hand_count = int(gesture_features.get("hand_count", 1))
         pinch_norm = gesture_features.get("pinch_norm")
 
         if is_thumbs_up:
-            if self.thumbs_up_start_time is None:
-                self.thumbs_up_start_time = elapsed
-            elif elapsed - self.thumbs_up_start_time >= 1.2 and elapsed - self.last_new_gesture_time >= 1.5:
-                self._clear_canvas("Thumbs up started new canvas")
-                self.last_new_gesture_time = elapsed
-                self.thumbs_up_start_time = None
+            if elapsed - self.last_gesture_command_time >= self.gesture_command_cooldown:
+                if self.object_mode:
+                    self._cycle_object_control_mode()
+                else:
+                    self._cycle_brush_color()
+                self.last_gesture_command_time = elapsed
             return
-        else:
-            self.thumbs_up_start_time = None
 
         if is_fist:
             if self.fist_start_time is None:
@@ -272,13 +290,21 @@ class MindSculptApp:
         else:
             self.fist_start_time = None
 
-        if is_open_palm and self.sketch_dirty and not self.object_mode:
+        if is_open_palm and hand_count >= 2 and elapsed - self.last_gesture_command_time >= self.gesture_command_cooldown:
+            self._save_current_design(auto=False, reason="Two-hand open palm save")
+            self.last_gesture_command_time = elapsed
+            return
+
+        if is_open_palm and self.sketch_dirty:
             if self.open_palm_start_time is None:
                 self.open_palm_start_time = elapsed
             elif elapsed - self.open_palm_start_time >= 3.0 and elapsed - self.last_open_palm_freeze >= 1.5:
                 if self._build_object_from_strokes():
                     self.snap_flash_until = time.time() + 0.35
-                    self.last_snap_label = "Open palm built 3D object"
+                    if len(self.object_layers) > 1:
+                        self.last_snap_label = f"Layer {len(self.object_layers)} added"
+                    else:
+                        self.last_snap_label = "Open palm built 3D object"
                     self.last_open_palm_freeze = elapsed
                     print("Open palm held. Converted sketch to 3D object.")
                     self.completed_strokes.clear()
@@ -296,22 +322,67 @@ class MindSculptApp:
             current = np.array(pinch_norm, dtype=np.float32)
             if self.last_pinch_pos is not None:
                 delta = current - self.last_pinch_pos
-                self.object_rotation[1] += float(delta[0]) * 3.2
-                self.object_rotation[0] += float(delta[1]) * 3.2
-                self.object_zoom = float(np.clip(self.object_zoom + (-delta[1] * 0.8), 0.6, 2.2))
-                self.last_snap_label = "Pinch and move to rotate"
+                if self.object_control_mode == "rotate":
+                    self.object_rotation[1] += float(delta[0]) * 3.2
+                    self.object_rotation[0] += float(delta[1]) * 3.2
+                    self.object_rotation_velocity[1] = float(delta[0]) * 0.28
+                    self.object_rotation_velocity[0] = float(delta[1]) * 0.28
+                    self.last_snap_label = "Control: rotate"
+                elif self.object_control_mode == "pan":
+                    self.object_pan[0] += float(delta[0]) * 1.2
+                    self.object_pan[1] += float(delta[1]) * 1.2
+                    self.object_pan_velocity[0] = float(delta[0]) * 0.22
+                    self.object_pan_velocity[1] = float(delta[1]) * 0.22
+                    self.last_snap_label = "Control: pan"
+                else:
+                    self.object_zoom = float(np.clip(self.object_zoom + (-delta[1] * 0.9), 0.55, 2.6))
+                    self.object_zoom_velocity = float(-delta[1]) * 0.08
+                    self.last_snap_label = "Control: zoom"
             self.last_pinch_pos = current
         else:
             self.last_pinch_pos = None
 
+    def _apply_object_dynamics(self):
+        if not self.object_mode:
+            self.object_rotation_velocity *= 0.0
+            self.object_pan_velocity *= 0.0
+            self.object_zoom_velocity = 0.0
+            return
+
+        self.object_rotation += self.object_rotation_velocity
+        self.object_pan += self.object_pan_velocity
+        self.object_zoom = float(np.clip(self.object_zoom + self.object_zoom_velocity, 0.55, 2.8))
+
+        self.object_pan[0] = float(np.clip(self.object_pan[0], -1.35, 1.35))
+        self.object_pan[1] = float(np.clip(self.object_pan[1], -1.0, 1.0))
+
+        self.object_rotation_velocity *= 0.88
+        self.object_pan_velocity *= 0.84
+        self.object_zoom_velocity *= 0.8
+
+    def _cycle_brush_color(self):
+        self.color_index = (self.color_index + 1) % len(self.DRAW_COLORS)
+        self.last_snap_label = f"Brush color {self.color_index + 1}"
+
+    def _cycle_object_control_mode(self):
+        order = ["rotate", "pan", "zoom"]
+        current_idx = order.index(self.object_control_mode) if self.object_control_mode in order else 0
+        self.object_control_mode = order[(current_idx + 1) % len(order)]
+        self.last_snap_label = f"Control mode: {self.object_control_mode}"
+
     def _clear_canvas(self, label: str):
+        self._save_current_design(auto=True, reason=label)
         self.completed_strokes.clear()
         self.current_stroke.clear()
         self.object_mode = False
         self.object_data = None
+        self.object_layers.clear()
         self.last_pointer = None
         self.last_snap_label = label
         self.sketch_dirty = False
+        self.object_rotation_velocity *= 0.0
+        self.object_pan_velocity *= 0.0
+        self.object_zoom_velocity = 0.0
 
     def _build_object_from_strokes(self) -> bool:
         mask = np.zeros((self.PANEL_HEIGHT, self.WORKSPACE_WIDTH), dtype=np.uint8)
@@ -359,11 +430,18 @@ class MindSculptApp:
             normalized_contours.append(normalized)
 
         base_depth = 0.18 + 0.85 * self.current_emotional_state["openness"] + 0.32 * self.current_emotional_state["agitation"]
-        self.object_data = {
+        layer = {
             "contours": normalized_contours,
             "depth": float(base_depth),
             "color": self._object_color(),
+            "z_offset": 0.0 if not self.object_layers else len(self.object_layers) * 0.26,
         }
+        if self.object_layers:
+            self.object_layers.append(layer)
+        else:
+            self.object_layers = [layer]
+
+        self.object_data = {"layers": self.object_layers}
         self.object_mode = True
         self.object_rotation = np.array([0.55, -0.2, 0.12], dtype=np.float32)
         self.object_zoom = 1.0 + 0.15 * self.current_emotional_state["openness"]
@@ -412,11 +490,37 @@ class MindSculptApp:
         return panel
 
     def _render_workspace_panel(self, elapsed: float) -> np.ndarray:
+        if self.gallery_mode:
+            panel = self._render_gallery_panel()
+            self._draw_workspace_hud(panel)
+            return panel
+
         if self.object_mode and self.object_data is not None:
             panel = self._render_object_panel(elapsed)
         else:
             panel = self._render_sketch_panel()
         self._draw_workspace_hud(panel)
+        return panel
+
+    def _render_gallery_panel(self) -> np.ndarray:
+        panel = np.full((self.PANEL_HEIGHT, self.WORKSPACE_WIDTH, 3), self.UI_BG, dtype=np.uint8)
+        cv2.putText(panel, "YOUR DESIGNS", (34, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.72, self.UI_TEXT, 2)
+        if not self.saved_designs:
+            cv2.putText(panel, "No saved designs yet. Press P in canvas view.", (34, 88), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (176, 180, 186), 1)
+            return panel
+
+        card_w, card_h = 190, 180
+        x0, y0 = 32, 70
+        gap_x, gap_y = 34, 24
+        for idx, design in enumerate(self.saved_designs[-8:]):
+            row = idx // 4
+            col = idx % 4
+            x = x0 + col * (card_w + gap_x)
+            y = y0 + row * (card_h + gap_y)
+            cv2.rectangle(panel, (x, y), (x + card_w, y + card_h), self.UI_BORDER, 1, cv2.LINE_AA)
+            cv2.putText(panel, design["date"], (x + 14, y + card_h - 34), cv2.FONT_HERSHEY_SIMPLEX, 0.45, self.UI_TEXT, 1)
+            cv2.putText(panel, design["time"], (x + 14, y + card_h - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.52, self.UI_TEXT, 1)
+            cv2.putText(panel, "*", (x + 128, y + card_h - 34), cv2.FONT_HERSHEY_SIMPLEX, 0.55, self.UI_ACCENT, 1)
         return panel
 
     def _render_sketch_panel(self) -> np.ndarray:
@@ -466,9 +570,7 @@ class MindSculptApp:
         if self.object_data is None:
             return surfaces
 
-        base_color = np.array(self.object_data["color"], dtype=np.float32)
-        depth = float(self.object_data["depth"])
-        contours: List[np.ndarray] = self.object_data["contours"]
+        layers: List[Dict[str, object]] = self.object_data.get("layers", [])
 
         rot_x, rot_y, rot_z = self.object_rotation
         rx = np.array(
@@ -487,43 +589,48 @@ class MindSculptApp:
         light_dir = np.array([0.35, -0.45, -1.0], dtype=np.float32)
         light_dir /= np.linalg.norm(light_dir)
 
-        for contour in contours:
-            front = np.column_stack([contour, np.full(len(contour), depth / 2, dtype=np.float32)])
-            back = np.column_stack([contour, np.full(len(contour), -depth / 2, dtype=np.float32)])
-            front_rot = front @ rotation.T
-            back_rot = back @ rotation.T
+        for layer in layers:
+            base_color = np.array(layer["color"], dtype=np.float32)
+            depth = float(layer["depth"])
+            z_offset = float(layer.get("z_offset", 0.0))
+            contours: List[np.ndarray] = layer["contours"]
+            for contour in contours:
+                front = np.column_stack([contour, np.full(len(contour), depth / 2 + z_offset, dtype=np.float32)])
+                back = np.column_stack([contour, np.full(len(contour), -depth / 2 + z_offset, dtype=np.float32)])
+                front_rot = front @ rotation.T
+                back_rot = back @ rotation.T
 
-            for idx in range(len(contour)):
-                nxt = (idx + 1) % len(contour)
-                quad = np.array([front_rot[idx], front_rot[nxt], back_rot[nxt], back_rot[idx]], dtype=np.float32)
-                normal = np.cross(quad[1] - quad[0], quad[3] - quad[0])
-                normal /= np.linalg.norm(normal) + 1e-6
-                shade = max(0.18, float(np.dot(normal, light_dir) * -1.0))
-                color = np.clip(base_color * (0.55 + 0.55 * shade), 30, 255).astype(np.uint8)
-                edge = np.clip(color * 0.7, 18, 255).astype(np.uint8)
+                for idx in range(len(contour)):
+                    nxt = (idx + 1) % len(contour)
+                    quad = np.array([front_rot[idx], front_rot[nxt], back_rot[nxt], back_rot[idx]], dtype=np.float32)
+                    normal = np.cross(quad[1] - quad[0], quad[3] - quad[0])
+                    normal /= np.linalg.norm(normal) + 1e-6
+                    shade = max(0.18, float(np.dot(normal, light_dir) * -1.0))
+                    color = np.clip(base_color * (0.55 + 0.55 * shade), 30, 255).astype(np.uint8)
+                    edge = np.clip(color * 0.7, 18, 255).astype(np.uint8)
+                    surfaces.append(
+                        {
+                            "points": self._project_points(quad),
+                            "depth": float(np.mean(quad[:, 2])),
+                            "color": tuple(int(v) for v in color),
+                            "edge": tuple(int(v) for v in edge),
+                            "convex": True,
+                        }
+                    )
+
+                front_normal = np.cross(front_rot[1] - front_rot[0], front_rot[2] - front_rot[0])
+                front_normal /= np.linalg.norm(front_normal) + 1e-6
+                front_shade = max(0.24, float(np.dot(front_normal, light_dir) * -1.0))
+                front_color = np.clip(base_color * (0.75 + 0.55 * front_shade), 40, 255).astype(np.uint8)
                 surfaces.append(
                     {
-                        "points": self._project_points(quad),
-                        "depth": float(np.mean(quad[:, 2])),
-                        "color": tuple(int(v) for v in color),
-                        "edge": tuple(int(v) for v in edge),
-                        "convex": True,
+                        "points": self._project_points(front_rot),
+                        "depth": float(np.mean(front_rot[:, 2])) + 0.002,
+                        "color": tuple(int(v) for v in front_color),
+                        "edge": tuple(int(v) for v in np.clip(front_color * 0.75, 20, 255).astype(np.uint8)),
+                        "convex": False,
                     }
                 )
-
-            front_normal = np.cross(front_rot[1] - front_rot[0], front_rot[2] - front_rot[0])
-            front_normal /= np.linalg.norm(front_normal) + 1e-6
-            front_shade = max(0.24, float(np.dot(front_normal, light_dir) * -1.0))
-            front_color = np.clip(base_color * (0.75 + 0.55 * front_shade), 40, 255).astype(np.uint8)
-            surfaces.append(
-                {
-                    "points": self._project_points(front_rot),
-                    "depth": float(np.mean(front_rot[:, 2])) + 0.002,
-                    "color": tuple(int(v) for v in front_color),
-                    "edge": tuple(int(v) for v in np.clip(front_color * 0.75, 20, 255).astype(np.uint8)),
-                    "convex": False,
-                }
-            )
 
         surfaces.sort(key=lambda item: item["depth"])
         return surfaces
@@ -532,8 +639,8 @@ class MindSculptApp:
         points = points_3d.copy()
         points[:, 2] += 4.0
         focal = 340.0 * self.object_zoom
-        x = (points[:, 0] / points[:, 2]) * focal + self.WORKSPACE_WIDTH / 2
-        y = (points[:, 1] / points[:, 2]) * focal + self.PANEL_HEIGHT / 2
+        x = (points[:, 0] / points[:, 2]) * focal + self.WORKSPACE_WIDTH / 2 + self.object_pan[0] * 220.0
+        y = (points[:, 1] / points[:, 2]) * focal + self.PANEL_HEIGHT / 2 + self.object_pan[1] * 180.0
         return np.column_stack([x, y]).astype(np.int32)
 
     def _draw_strokes(self, panel: np.ndarray):
@@ -570,14 +677,16 @@ class MindSculptApp:
         audio_features: Optional[Dict[str, object]],
     ):
         overlay = panel.copy()
-        cv2.rectangle(overlay, (0, 0), (self.CAMERA_WIDTH, 100), (16, 22, 34), -1)
-        cv2.addWeighted(overlay, 0.44, panel, 0.56, 0, panel)
-
-        cv2.putText(panel, "Camera draw view", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
-        cv2.putText(panel, f"Time {elapsed:05.1f}s", (24, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (210, 210, 210), 2)
-        cv2.putText(panel, "Point to draw", (250, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (210, 210, 210), 2)
-        cv2.putText(panel, "Open palm 3s builds 3D", (430, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (210, 210, 210), 2)
-        cv2.putText(panel, "Thumbs up new  Fist clear  Q quit", (630, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (210, 210, 210), 2)
+        cv2.rectangle(overlay, (0, 0), (self.CAMERA_WIDTH, 110), (22, 24, 30), -1)
+        cv2.addWeighted(overlay, 0.52, panel, 0.48, 0, panel)
+        cv2.putText(panel, "MADE WITH CLAUDE CODE", (24, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.48, self.UI_TEXT, 1)
+        cv2.putText(panel, " ", (250, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.48, self.UI_ACCENT, 1)
+        self._draw_button(panel, (24, 46, 140, 34), "SAVE DRAWING (P)")
+        self._draw_button(panel, (176, 46, 140, 34), "CLEAR (C)")
+        self._draw_button(panel, (328, 46, 170, 34), "VIEW DESIGNS (V)")
+        cv2.putText(panel, f"T {elapsed:05.1f}s", (520, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.58, self.UI_TEXT, 1)
+        cv2.putText(panel, "Open palm 3s = 3D/layer", (640, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.54, self.UI_TEXT, 1)
+        cv2.putText(panel, "Thumbs up: cycle color/control | Two-hand open palm: save", (440, 93), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (198, 204, 214), 1)
 
         for idx, color in enumerate(self.DRAW_COLORS):
             x = 24 + idx * 32
@@ -599,20 +708,31 @@ class MindSculptApp:
 
     def _draw_workspace_hud(self, panel: np.ndarray):
         overlay = panel.copy()
-        cv2.rectangle(overlay, (0, 0), (self.WORKSPACE_WIDTH, 100), (10, 14, 22), -1)
-        cv2.addWeighted(overlay, 0.52, panel, 0.48, 0, panel)
+        cv2.rectangle(overlay, (0, 0), (self.WORKSPACE_WIDTH, 110), (14, 16, 22), -1)
+        cv2.addWeighted(overlay, 0.5, panel, 0.5, 0, panel)
 
-        title = "3D object view" if self.object_mode else "Shape canvas"
+        title = "YOUR DESIGN" if self.object_mode else "CANVAS"
+        if self.gallery_mode:
+            title = "ALL DESIGNS"
         subtitle = self.last_snap_label
-        controls = "Pinch and move hand to rotate  IJKL/UO adjust  [-]/[=] zoom  R reset"
+        controls = "Gesture-first: thumbs up cycles control mode, pinch manipulates, fist hold clears."
         if not self.object_mode:
-            controls = "Sketch mirrors here. Point draws, thumbs up starts fresh, open palm 3s builds 3D"
+            controls = "Point draws, thumbs up cycles brush color, open palm 3s builds 3D/layer, two-hand palm saves."
+        if self.gallery_mode:
+            controls = "Press V to go back to canvas"
 
         cv2.putText(panel, title, (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
         cv2.putText(panel, subtitle, (24, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (210, 210, 210), 2)
-        cv2.putText(panel, controls, (24, 104), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (195, 215, 240), 2)
+        cv2.putText(panel, controls, (24, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (195, 215, 240), 1)
+        if self.object_mode and not self.gallery_mode:
+            cv2.putText(panel, f"Mode: {self.object_control_mode.upper()} | Layers: {len(self.object_layers)}", (640, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.62, self.UI_TEXT, 1)
 
         self._draw_state_bars(panel, self.PANEL_HEIGHT - 130)
+
+    def _draw_button(self, panel: np.ndarray, rect: Tuple[int, int, int, int], label: str):
+        x, y, w, h = rect
+        cv2.rectangle(panel, (x, y), (x + w, y + h), self.UI_BORDER, 1, cv2.LINE_AA)
+        cv2.putText(panel, label, (x + 10, y + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.46, self.UI_TEXT, 1)
 
     def _draw_state_bars(self, panel: np.ndarray, start_y: int):
         labels = [
@@ -638,19 +758,18 @@ class MindSculptApp:
             self.running = False
             return False
 
+        # Keyboard is intentionally minimized; gestures are the primary controls.
         if key in (ord("c"), ord("C")):
             self._clear_canvas("Canvas cleared")
             return True
 
-        if key in (ord("n"), ord("N")):
-            self.object_mode = False
-            self.object_data = None
-            self.last_snap_label = "Sketch mode"
-            self.last_pointer = None
+        if key in (ord("v"), ord("V")):
+            self.gallery_mode = not self.gallery_mode
+            self.last_snap_label = "Viewing designs" if self.gallery_mode else "Returned to canvas"
             return True
 
-        if ord("1") <= key <= ord("5"):
-            self.color_index = key - ord("1")
+        if key in (ord("p"), ord("P")):
+            self._save_current_design()
             return True
 
         if key in (32, 13):
@@ -665,27 +784,49 @@ class MindSculptApp:
         if key in (ord("r"), ord("R")) and self.object_mode:
             self.object_rotation = np.array([0.55, -0.2, 0.12], dtype=np.float32)
             self.object_zoom = 1.0
+            self.object_pan = np.array([0.0, 0.0], dtype=np.float32)
+            self.object_rotation_velocity *= 0.0
+            self.object_pan_velocity *= 0.0
+            self.object_zoom_velocity = 0.0
             return True
 
-        if self.object_mode:
-            if key in (ord("j"), ord("J")):
-                self.object_rotation[1] -= 0.08
-            elif key in (ord("l"), ord("L")):
-                self.object_rotation[1] += 0.08
-            elif key in (ord("i"), ord("I")):
-                self.object_rotation[0] -= 0.08
-            elif key in (ord("k"), ord("K")):
-                self.object_rotation[0] += 0.08
-            elif key in (ord("u"), ord("U")):
-                self.object_rotation[2] -= 0.08
-            elif key in (ord("o"), ord("O")):
-                self.object_rotation[2] += 0.08
-            elif key == ord("-"):
-                self.object_zoom = max(0.55, self.object_zoom - 0.08)
-            elif key == ord("="):
-                self.object_zoom = min(2.4, self.object_zoom + 0.08)
-
         return True
+
+    def _save_current_design(self, auto: bool = False, reason: str = ""):
+        has_anything = bool(self.completed_strokes or len(self.current_stroke) > 1 or self.object_mode or self.object_layers)
+        if not has_anything:
+            if not auto:
+                self.last_snap_label = "Nothing to save yet"
+            return
+
+        now = time.localtime()
+        stamp = time.strftime("%Y%m%d_%H%M%S", now)
+        workspace_panel = self._render_object_panel(0.0) if self.object_mode and self.object_data is not None else self._render_sketch_panel()
+        image_path = self.export_dir / f"{stamp}.png"
+        meta_path = self.export_dir / f"{stamp}.json"
+        cv2.imwrite(str(image_path), workspace_panel)
+
+        metadata = {
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S", now),
+            "auto_saved": bool(auto),
+            "reason": reason,
+            "stroke_count": len(self.completed_strokes),
+            "layer_count": len(self.object_layers),
+            "object_mode": bool(self.object_mode),
+            "brush_color_index": int(self.color_index),
+            "brush_color_bgr": list(self.DRAW_COLORS[self.color_index]),
+        }
+        with meta_path.open("w", encoding="utf-8") as f:
+            json.dump(metadata, f, indent=2)
+
+        entry = {
+            "date": time.strftime("%B %d", now).upper(),
+            "time": time.strftime("%I:%M %p", now).lstrip("0"),
+            "path": str(image_path),
+        }
+        self.saved_designs.append(entry)
+        action = "Auto-saved" if auto else "Saved"
+        self.last_snap_label = f"{action} design {len(self.saved_designs)}"
 
     def _end_session(self):
         elapsed = time.time() - self.session_start_time if self.session_start_time else 0.0

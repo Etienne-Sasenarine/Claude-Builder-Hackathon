@@ -4,13 +4,16 @@ A live webcam drawing app where you sketch in the air with hand gestures while a
 
 ## Overview
 
-This project now behaves much closer to `janusdesigns/air-canvas`: it opens a continuous live view, tracks your hand, lets you draw with a pointed index finger, and shows an always-updating visual response instead of waiting for a fixed two-minute session to finish.
+This project now behaves much closer to `janusdesigns/air-canvas`: it opens a continuous live view, tracks your hand, lets you draw with a pointed index finger, and shows an always-updating visual response instead of waiting for a fixed two-minute session to finish. The app is implemented in Python only.
 
 ## Features
 
 - Live air drawing with one-finger pointing
 - Real-time gesture analysis with MediaPipe
 - Real-time audio analysis with librosa and sounddevice
+- Retro split-screen visualization layout styled like the reference mockups
+- Improved 3D manipulation with rotate/pan/zoom control modes
+- Layered 3D building so new sketches can be stacked on top of existing geometry
 - Live emotional mesh preview rendered in the same window
 - Graceful fallbacks when optional ML or API packages are missing
 - Session snapshots and optional Claude reflection when you quit
@@ -36,11 +39,22 @@ python mindsculpt.py
 Controls:
 
 ```text
-Point with index finger  Draw
-1-5                      Change color
-C                        Clear all strokes
-Q / Esc                  Quit and save session
+Point with index finger   Draw
+Thumbs up                 Cycle brush color (drawing) / cycle 3D control mode (object)
+Open palm (3s)            Build first 3D object or add another 3D layer
+Open palm with 2 hands    Save current design to disk
+Pinch + move              Manipulate object in selected control mode
+Fist hold                 Clear all strokes/object layers (auto-saves first)
+
+Keyboard fallback only:
+P                         Save current design card
+V                         Toggle design gallery view
+C                         Clear all strokes/object layers
+R                         Reset 3D transform
+Q / Esc                   Quit and save session
 ```
+
+When you clear (`C`) or trigger a gesture clear, the current design is automatically saved to `saved_designs/` as a PNG plus JSON metadata.
 
 Optional flags:
 
