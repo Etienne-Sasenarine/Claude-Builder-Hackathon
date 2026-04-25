@@ -40,14 +40,19 @@ Controls:
 
 ```text
 Point with index finger   Draw
-Thumbs up                 Cycle brush color (drawing) / cycle 3D control mode (object)
+Thumbs up (hold)          Cycle brush color (drawing) / cycle 3D control mode (object)
+2-hand thumbs up (hold)   Cycle 3D control mode in reverse
 Open palm (3s)            Build first 3D object or add another 3D layer
-Open palm with 2 hands    Save current design to disk
 Pinch + move              Manipulate object in selected control mode
 Fist hold                 Clear all strokes/object layers (auto-saves first)
 
+Layer workflow:
+1) Hold open palm 3s to enter 3D mode (drawing locks).
+2) Hold open palm 3s again to return to layer drawing mode.
+3) Draw the new layer, then hold open palm 3s to add it on top of existing 3D.
+
 Keyboard fallback only:
-P                         Save current design card
+P                         Show save policy hint (save happens on clear)
 V                         Toggle design gallery view
 C                         Clear all strokes/object layers
 R                         Reset 3D transform
