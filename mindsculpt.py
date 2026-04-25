@@ -20,6 +20,7 @@ from expression_modes import EXPRESSION_MODES, STROKE_STYLES, mode_names
 from reflection_engine import build_reflection, dominant_visual_description
 from gesture_analyzer import GestureAnalyzer
 from session_metrics import GestureMetricsTracker
+from prompt_system import get_session_prompts, get_prompt_reflection, get_session_summary
 
 
 class MindSculptApp:
@@ -127,6 +128,21 @@ class MindSculptApp:
         self._setup_metric_state()
         self.ui_buttons = self._build_ui_buttons()
 
+        # Prompt system state
+        self.prompts_queue: List[Dict] = []
+        self.current_prompt: Optional[Dict] = None
+        self.completed_prompts: List[Dict] = []
+        self.prompt_number: int = 0
+        self.session_summary_title: str = ""
+        self.session_summary_text: str = ""
+
+        # Live drawing color state (updated per frame while drawing)
+        self.live_speed_ema: float = 0.0
+        self.live_sharp_flash_until: float = 0.0
+        self.live_draw_density: float = 0.0
+        self.live_is_paused: bool = False
+        self.live_pause_start: float = 0.0
+
     def start(self):
         print("=" * 56)
         print("MindSculpt Air Canvas")
@@ -215,6 +231,12 @@ class MindSculptApp:
         is_drawing = bool(gesture_features.get("is_drawing")) and pointer_norm is not None
 
         if is_drawing:
+            # Update live color state
+            velocity = float(gesture_features.get("velocity", 0.0))
+            self.live_speed_ema = 0.8 * self.live_speed_ema + 0.2 * velocity
+            self.live_draw_density = min(1.0, self.live_draw_density + 0.025)
+            self.live_is_paused = False
+
             point = self._stylize_point((float(pointer_norm[0]), float(pointer_norm[1])), gesture_features)
             self._update_metrics_from_point(point, elapsed)
             if not self.current_stroke:
@@ -236,6 +258,13 @@ class MindSculptApp:
             self.metric_state["active_draw_time"] += max(0.0, elapsed - self.metric_state["last_metric_ts"])
             self.metric_state["last_metric_ts"] = elapsed
             return
+
+        # Decay live state when not drawing
+        self.live_draw_density = max(0.0, self.live_draw_density - 0.018)
+        self.live_speed_ema = max(0.0, self.live_speed_ema * 0.92)
+        if not self.live_is_paused and not is_drawing:
+            self.live_is_paused = True
+            self.live_pause_start = elapsed
 
         if len(self.current_stroke) > 2:
             stroke_len = 0.0
@@ -451,6 +480,23 @@ class MindSculptApp:
             self._cycle_stroke_style(1)
 
     def _start_reflection(self):
+        # Initialise or advance the prompt queue
+        if not self.prompts_queue or self.prompt_number >= len(self.prompts_queue):
+            self.prompts_queue = get_session_prompts()
+            self.completed_prompts = []
+            self.prompt_number = 0
+            self.session_summary_title = ""
+            self.session_summary_text = ""
+
+        self.current_prompt = self.prompts_queue[self.prompt_number]
+        self.prompt_number += 1
+
+        # Auto-select expression mode that matches the prompt feeling
+        base_mode = self.current_prompt.get("base_mode", "calm")
+        if base_mode in EXPRESSION_MODES:
+            self.expression_mode = base_mode
+
+        # Reset per-prompt state
         self.app_state = "reflecting"
         self.reflection_text = ""
         self.reflection_questions = []
@@ -458,22 +504,57 @@ class MindSculptApp:
         self._setup_metric_state()
         self.metrics_tracker.start(0.0)
         self.session_start_time = time.time()
-        self.last_snap_label = "Reflection started. Pinch/point to sculpt."
+
+        # Reset live color state
+        self.live_speed_ema = 0.0
+        self.live_sharp_flash_until = 0.0
+        self.live_draw_density = 0.0
+        self.live_is_paused = False
+        self.live_pause_start = 0.0
+
+        prompt_display = self.current_prompt["text"]
+        n_total = len(self.prompts_queue)
+        self.last_snap_label = f"Prompt {self.prompt_number}/{n_total}: {prompt_display}"
 
     def _finish_reflection(self):
         if self.app_state != "reflecting":
             return
-        self.app_state = "summary"
+
         elapsed = max(0.0, time.time() - self.session_start_time) if self.session_start_time else 0.0
         metrics = self.metrics_tracker.finalize(elapsed).to_dict()
         metrics["expressionMode"] = self.expression_mode
         metrics["strokeStyle"] = self.stroke_style
         metrics["dominantVisualDescription"] = dominant_visual_description(metrics)
         self.session_summary_data = metrics
-        title, reflection, questions = build_reflection(metrics, self.user_context_text)
+
+        if self.current_prompt:
+            title, reflection, questions = get_prompt_reflection(self.current_prompt, metrics)
+            self.completed_prompts.append({
+                "prompt": self.current_prompt,
+                "metrics": metrics,
+                "reflection": reflection,
+            })
+        else:
+            title, reflection, questions = build_reflection(metrics, self.user_context_text)
+
         self.reflection_text = f"{title}: {reflection}"
         self.reflection_questions = questions
-        self.last_snap_label = "Reflection complete"
+
+        prompts_done = len(self.completed_prompts)
+        remaining = len(self.prompts_queue) - prompts_done
+        if remaining > 0:
+            self.app_state = "summary"
+            self.last_snap_label = (
+                f"Prompt {prompts_done}/{len(self.prompts_queue)} done. "
+                f"{remaining} remaining. Press S or N for next."
+            )
+        else:
+            # All prompts complete — generate overall session summary
+            sum_title, sum_text = get_session_summary(self.completed_prompts)
+            self.session_summary_title = sum_title
+            self.session_summary_text = sum_text
+            self.app_state = "session_summary"
+            self.last_snap_label = "Session complete. Press S to start a new session."
 
     def _cycle_expression_mode(self, direction: int):
         keys = mode_names()
@@ -487,12 +568,49 @@ class MindSculptApp:
         self.last_snap_label = f"Stroke Style: {self.stroke_style}"
 
     def _active_color(self) -> Tuple[int, int, int]:
-        cfg = EXPRESSION_MODES.get(self.expression_mode, EXPRESSION_MODES["custom"])
-        palette = cfg.palette
-        if self.expression_mode != "custom" and palette:
-            total = len(self.completed_strokes) + len(self.current_stroke)
-            return palette[total % len(palette)]
-        return self.DRAW_COLORS[self.color_index]
+        # Prompt palette takes precedence; fall back to expression mode or custom
+        if self.current_prompt and self.current_prompt.get("palette"):
+            palette = self.current_prompt["palette"]
+        else:
+            cfg = EXPRESSION_MODES.get(self.expression_mode, EXPRESSION_MODES["custom"])
+            palette = cfg.palette
+            if not palette:
+                return self.DRAW_COLORS[self.color_index]
+
+        total = len(self.completed_strokes)
+        base_b, base_g, base_r = palette[total % len(palette)]
+
+        # --- Live movement modifiers ---
+        # Speed: faster → brighter / more saturated (0.55–1.45)
+        speed_norm = min(1.0, self.live_speed_ema * 10.0)
+        brightness = 0.55 + 0.9 * speed_norm
+
+        # Dense repeated drawing → darker, heavier
+        darkness = 1.0 - 0.35 * min(1.0, self.live_draw_density)
+
+        # Pausing → dims and desaturates
+        pause_dim = 1.0
+        if self.live_is_paused and self.live_pause_start > 0.0:
+            pause_sec = time.time() - self.live_pause_start
+            pause_dim = max(0.55, 1.0 - 0.3 * min(1.0, pause_sec / 1.5))
+
+        b = float(base_b) * brightness * darkness * pause_dim
+        g = float(base_g) * brightness * darkness * pause_dim
+        r = float(base_r) * brightness * darkness * pause_dim
+
+        # Sharp-turn flash: warm accent burst (yellow-orange tint)
+        now = time.time()
+        if now < self.live_sharp_flash_until:
+            frac = (self.live_sharp_flash_until - now) / 0.15
+            b = b * (1.0 - 0.5 * frac)
+            g = min(255.0, g + 55.0 * frac)
+            r = min(255.0, r + 80.0 * frac)
+
+        return (
+            int(np.clip(b, 0, 255)),
+            int(np.clip(g, 0, 255)),
+            int(np.clip(r, 0, 255)),
+        )
 
     def _stylize_point(self, point: Tuple[float, float], gesture_features: Dict[str, object]) -> Tuple[float, float]:
         cfg = EXPRESSION_MODES.get(self.expression_mode, EXPRESSION_MODES["custom"])
@@ -526,6 +644,8 @@ class MindSculptApp:
                 angle = float(np.dot(v, m["last_vector"]))
                 if angle < 0.6:
                     m["direction_changes"] += 1
+                if angle < 0.2:  # very sharp turn → trigger color flash
+                    self.live_sharp_flash_until = elapsed + 0.15
                 m["last_vector"] = v
             elif dist > 1e-4:
                 m["last_vector"] = delta / (dist + 1e-6)
@@ -730,6 +850,9 @@ class MindSculptApp:
         self._draw_control_overlay(ui)
         if self.app_state == "summary":
             self._draw_reflection_overlay(ui)
+        elif self.app_state == "session_summary":
+            self._draw_reflection_overlay(ui)
+            self._draw_session_summary_overlay(ui)
         return ui
 
     def _render_camera_panel(
@@ -1008,21 +1131,30 @@ class MindSculptApp:
         cv2.rectangle(overlay, (0, 0), (self.WORKSPACE_WIDTH, 110), (14, 16, 22), -1)
         cv2.addWeighted(overlay, 0.5, panel, 0.5, 0, panel)
 
-        title = "YOUR DESIGN" if self.object_mode else "CANVAS"
         if self.gallery_mode:
-            title = "ALL DESIGNS"
-        elif self.layer_capture_mode:
-            title = "LAYER DRAW MODE"
-        subtitle = self.last_snap_label
-        controls = "Pinch to draw in 3D space, open palm 3s to build layers, fist hold resets."
-        if not self.object_mode:
-            controls = "Movement controls expression: speed, sharp turns, and spread reshape your strokes live."
-        if self.gallery_mode:
-            controls = "Press V to go back to canvas"
+            cv2.putText(panel, "ALL DESIGNS", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
+            cv2.putText(panel, self.last_snap_label, (24, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (210, 210, 210), 1)
+            cv2.putText(panel, "Press V to go back to canvas", (24, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (195, 215, 240), 1)
+            return
 
-        cv2.putText(panel, title, (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
-        cv2.putText(panel, subtitle, (24, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (210, 210, 210), 2)
-        cv2.putText(panel, controls, (24, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (195, 215, 240), 1)
+        # Prompt card — show the current creative prompt prominently
+        if self.current_prompt and self.app_state in ("reflecting", "summary"):
+            prompt_text = self.current_prompt["text"]
+            n_total = len(self.prompts_queue)
+            counter_label = f"Prompt {self.prompt_number} of {n_total}"
+
+            # Prompt text in accent colour — big and clear
+            cv2.putText(panel, prompt_text, (24, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.95, self.UI_ACCENT, 2)
+            cv2.putText(panel, counter_label, (24, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (180, 200, 220), 1)
+        elif self.layer_capture_mode:
+            cv2.putText(panel, "LAYER DRAW MODE", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
+        elif self.object_mode:
+            cv2.putText(panel, "YOUR DESIGN", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
+        else:
+            cv2.putText(panel, "CANVAS", (24, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2)
+
+        cv2.putText(panel, self.last_snap_label, (24, 92), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (195, 215, 240), 1)
+
         if self.object_mode and not self.gallery_mode:
             cv2.putText(panel, f"Mode: {self.object_control_mode.upper()} | Layers: {len(self.object_layers)}", (640, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.62, self.UI_TEXT, 1)
 
@@ -1069,6 +1201,45 @@ class MindSculptApp:
         for line in self._reflection_lines():
             cv2.putText(ui, line, (1112, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (210, 214, 222), 1)
             y += 24
+
+    def _draw_session_summary_overlay(self, ui: np.ndarray):
+        """Full-session pattern summary shown after all prompts are completed."""
+        overlay = ui.copy()
+        cv2.rectangle(overlay, (200, 140), (1720, 540), (12, 16, 24), -1)
+        cv2.addWeighted(overlay, 0.85, ui, 0.15, 0, ui)
+
+        # Title
+        cv2.putText(ui, "SESSION SUMMARY", (240, 185), cv2.FONT_HERSHEY_SIMPLEX, 0.9, self.UI_ACCENT, 2)
+        cv2.line(ui, (240, 196), (1700, 196), self.UI_BORDER, 1, cv2.LINE_AA)
+
+        # Per-prompt recap (left column)
+        y = 225
+        cv2.putText(ui, "Prompts completed:", (240, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (180, 200, 220), 1)
+        y += 24
+        for entry in self.completed_prompts:
+            p_text = entry["prompt"].get("text", "")
+            energy = entry["metrics"].get("movementEnergy", "-")
+            smooth = entry["metrics"].get("smoothness", "-")
+            line = f"  {p_text}  [{energy} energy, {smooth}]"
+            cv2.putText(ui, line, (240, y), cv2.FONT_HERSHEY_SIMPLEX, 0.48, self.UI_TEXT, 1)
+            y += 22
+
+        # Overall pattern (right / below)
+        y += 14
+        cv2.putText(ui, self.session_summary_title, (240, y), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (240, 240, 240), 2)
+        y += 28
+        for line in self._wrap_text(self.session_summary_text, 90):
+            cv2.putText(ui, line, (240, y), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 214, 222), 1)
+            y += 22
+
+        # Footer hint
+        cv2.putText(
+            ui,
+            "MindSculpt is a creative reflection tool. It does not diagnose, treat, or replace professional care.",
+            (240, 510),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.44, (160, 168, 180), 1,
+        )
+        cv2.putText(ui, "Press S to start a new session.", (240, 530), cv2.FONT_HERSHEY_SIMPLEX, 0.5, self.UI_ACCENT, 1)
 
     def _reflection_lines(self) -> List[str]:
         data = self.session_summary_data or {}
@@ -1146,6 +1317,12 @@ class MindSculptApp:
 
         if key in (ord("s"), ord("S")):
             self._start_reflection()
+            return True
+
+        if key in (ord("n"), ord("N")):
+            # Advance to the next prompt (same as S when viewing a reflection)
+            if self.app_state in ("summary", "session_summary"):
+                self._start_reflection()
             return True
 
         if key in (ord("f"), ord("F")):
