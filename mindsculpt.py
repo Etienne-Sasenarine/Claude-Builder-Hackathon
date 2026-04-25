@@ -325,7 +325,7 @@ class MindSculptApp:
             if self.fist_start_time is None:
                 self.fist_start_time = elapsed
             elif elapsed - self.fist_start_time >= 1.6 and elapsed - self.last_fist_clear_time >= 1.5:
-                self._clear_canvas("Fist hold cleared canvas")
+                self._clear_canvas("Fist hold cleared canvas", advance_prompt=True)
                 self.last_fist_clear_time = elapsed
                 self.fist_start_time = None
             return
@@ -463,7 +463,7 @@ class MindSculptApp:
         elif action == "finish":
             self._finish_reflection()
         elif action == "reset":
-            self._clear_canvas("Sculpture reset")
+            self._clear_canvas("Sculpture reset", advance_prompt=True)
             self.object_layers.clear()
             self.object_data = None
             self.app_state = "reflecting"
@@ -726,7 +726,8 @@ class MindSculptApp:
         self.object_control_mode = order[(current_idx + direction) % len(order)]
         self.last_snap_label = f"Control mode: {self.object_control_mode}"
 
-    def _clear_canvas(self, label: str):
+    def _clear_canvas(self, label: str, advance_prompt: bool = False):
+        had_3d_drawing = self.object_data is not None or bool(self.object_layers) or self.object_mode
         self._save_current_design(auto=True, reason=label)
         self.completed_strokes.clear()
         self.current_stroke.clear()
@@ -740,6 +741,9 @@ class MindSculptApp:
         self.object_rotation_velocity *= 0.0
         self.object_pan_velocity *= 0.0
         self.object_zoom_velocity = 0.0
+
+        if advance_prompt and had_3d_drawing:
+            self._start_reflection()
 
     def _build_object_from_strokes(self) -> bool:
         mask = np.zeros((self.PANEL_HEIGHT, self.WORKSPACE_WIDTH), dtype=np.uint8)
